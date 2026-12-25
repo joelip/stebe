@@ -2,11 +2,38 @@
 
 **Always-in-sync App Tree and simulator-free visual compiler for SwiftUI and UIKit.**
 
-Point `stebe` at an iOS SwiftUI `.xcodeproj` (both classic `project.pbxproj` and Xcode 27 `project.xcproj` formats work out of the box). Without booting an iOS Simulator or wrapping your views in custom components, it mounts your real SwiftUI screens headlessly on macOS, explores concrete navigation and state transitions, and outputs a live-reloading spatial App Tree, Retina PNG contact sheets, vector HTML fragments, and component blast-radius maps.
+> This is a fork of [joshp123/stebe](https://github.com/joshp123/stebe) that adds UIKit and iPad support and rebuilds about 8 times faster. See [what's different](#whats-different-in-this-fork).
+
+Point `stebe` at an iOS SwiftUI or UIKit `.xcodeproj` or `.xcworkspace` (both classic `project.pbxproj` and Xcode 27 `project.xcproj` formats work out of the box). Without booting an iOS Simulator or wrapping your views in custom components, it mounts your real screens headlessly on macOS, explores concrete navigation and state transitions, and outputs a live-reloading spatial App Tree, Retina PNG contact sheets, vector HTML fragments, and component blast-radius maps.
 
 macOS on Apple Silicon · Xcode (iPhoneOS SDK) · MIT licence
 
 ![Trailbook App Tree in Stebe](docs/trailbook-app-tree.png)
+
+## What's different in this fork
+
+The fork starts from upstream v0.1.1. The commands and the viewer work the same way.
+
+| | Upstream v0.1.1 | This fork |
+| --- | --- | --- |
+| **UI frameworks** | SwiftUI | SwiftUI and UIKit |
+| **Projects** | `.xcodeproj` that Stebe can compile itself | Also `.xcworkspace`, storyboards, Objective-C and anything else `xcodebuild` can build ([engines](#uikit-apps-and-build-engines)) |
+| **Devices** | iPhone 17 Pro and 12 mini | Also iPad Pro 11-inch and 13-inch ([`--device`](#iphone-and-ipad)) |
+| **Rebuild after an edit** | 55.8 s | 7.0 s |
+| **Rebuild with no change** | 49.0 s | 5.5 s |
+| **HTML compared with the real render** | 2.5% average difference | 0.8% average difference |
+
+The numbers are for the bundled Trailbook app on an M5 Ultra with 30 cores. Stebe now explores and renders in several processes at once, so fewer cores mean a smaller gain.
+
+Other changes:
+
+- **Sandbox:** macOS itself now keeps your app away from your Mac's files, preferences and network. Upstream redirects those calls inside the app's process, which some code can get around.
+- **Crashes:** a crash or hang in your app is reported at the control that caused it, and the build carries on.
+- **Missing renders:** screens that could not be rendered are listed as warnings and in `stebe map`.
+- **Live rebuilds:** `stebe serve` also rebuilds after changes to assets, strings, storyboards and Objective-C files.
+- **Blast radius:** `stebe impact` follows a change in a method to every screen that uses its type.
+
+There are no prebuilt releases of this fork, so [build it from source](#install-one-prompt).
 
 ## Why
 
@@ -15,7 +42,7 @@ Designing and building iOS apps with coding agents usually forces a bad choice:
 - **Mocking in HTML/CSS or external canvases** gives you a fast board of screens, but none of it is your Swift code, native iOS controls, or real data, and it drifts out of sync as soon as you edit the app.
 - **Booting an iOS Simulator** renders the real app, but costs 2 to 7 GB of RAM per simulator, takes tens of seconds per loop, and only shows one screen and one state at a time.
 
-Stebe compiles your SwiftUI target against the iPhoneOS SDK, retags the Mach-O binary to run headlessly under Mac Catalyst (~200 MB RAM, no Simulator) with a CoreText Dynamic Type interposer, and compiles a self-contained Protobuf + vector HTML bundle alongside every build.
+Stebe compiles your app against the iPhoneOS SDK, retags the Mach-O binary to run headlessly under Mac Catalyst (~200 MB RAM, no Simulator) with a CoreText Dynamic Type interposer, and compiles a self-contained Protobuf + vector HTML bundle alongside every build.
 
 ![Trailbook App Tree in Dark Mode](docs/trailbook-app-tree-dark.png)
 
@@ -24,7 +51,7 @@ Stebe compiles your SwiftUI target against the iPhoneOS SDK, retags the Mach-O b
 Paste this into Claude Code, Codex, T3 Code, or any coding agent on your Mac:
 
 ```text
-Install this fork of Stebe from https://github.com/joelip/stebe, branch `fast-uikit`. Build `./cmd/stebe` from source with Go, place `stebe` on my PATH, and install `SKILL.md` into my agent skills directory. Do not use the upstream releases: they do not contain this work. Show me what you will add or change before changing anything.
+Install this fork of Stebe from https://github.com/joelip/stebe. Build `./cmd/stebe` from source with Go, place `stebe` on my PATH, and install `SKILL.md` into my agent skills directory. Do not use the upstream releases: they do not contain this work. Show me what you will add or change before changing anything.
 ```
 
 ### Manual install
@@ -32,7 +59,7 @@ Install this fork of Stebe from https://github.com/joelip/stebe, branch `fast-ui
 Clone the fork, then build it with Go 1.24+ into a folder on your `PATH`:
 
 ```bash
-git clone -b fast-uikit https://github.com/joelip/stebe
+git clone https://github.com/joelip/stebe
 cd stebe
 go build -o ~/.local/bin/stebe ./cmd/stebe
 ```
@@ -94,15 +121,6 @@ stebe build MyApp.xcodeproj --engine xcode --xcodebuild-arg -skipMacroValidation
 The first `xcode` build compiles a support library, which takes about 15 seconds, and builds your whole app. Later builds reuse both from `~/Library/Caches/stebe`. You can delete that folder at any time.
 
 For UIKit, Stebe taps buttons, bar buttons, tab bars, table and collection view cells, switches, segmented controls, alerts and button menus. Typing, sliders, pickers, swipe actions and custom gestures are listed as unverified. Branch coverage and component reuse are only tracked for SwiftUI views.
-
-### Speed
-
-Stebe explores and renders in several host processes at once and reuses them, so speed depends on your core count. These are times for one-line edits to the bundled Trailbook app, on an M5 Ultra with 30 cores:
-
-| | Before | Now |
-| --- | --- | --- |
-| Rebuild after an edit | 55.8 s | 7.0 s |
-| Rebuild with no change | 49.0 s | 5.5 s |
 
 ### Settings
 
@@ -195,4 +213,4 @@ Other limits:
 
 MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Questions or feedback: [@jjpcodes](https://x.com/jjpcodes).
+Stebe was created by [@jjpcodes](https://x.com/jjpcodes). Problems with UIKit, iPad or the `xcode` engine come from this fork, so please don't report them upstream.
