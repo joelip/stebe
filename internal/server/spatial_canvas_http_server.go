@@ -33,6 +33,7 @@ type SpatialCanvasServerConfig struct {
 	SkipRender         bool
 	SkipVisualProof    bool
 	ExporterScriptPath string
+	Host               builder.HostOptions
 	DisableAutoWatch   bool
 }
 
@@ -405,6 +406,7 @@ func (s *SpatialCanvasHTTPServer) runBuildInternal() (*builder.BuildApplicationR
 		SkipRender:         s.config.SkipRender,
 		SkipVisualProof:    s.config.SkipVisualProof,
 		ExporterScriptPath: s.config.ExporterScriptPath,
+		Host:               s.config.Host,
 	})
 	if err != nil {
 		s.mu.Lock()

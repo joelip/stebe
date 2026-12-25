@@ -37,6 +37,7 @@ type BuildApplicationOptions struct {
 	AnalyzerScriptPath  string
 	ExporterScriptPath  string
 	PreRenderedBoxesDir string
+	Host                HostOptions
 }
 
 func (o BuildApplicationOptions) context() context.Context {
@@ -61,6 +62,7 @@ type BuildApplicationResult struct {
 	RenderSkipped            bool
 	InspectedRenderedBoxSets int
 	PublishedSnapshot        bool
+	Engine                   Engine
 	// Warnings lists renders that are missing or uncertain. The build still succeeds.
 	Warnings []string
 }
@@ -73,8 +75,9 @@ type ExternalBuildStatusFile struct {
 	SourceTreeHash  string `json:"sourceTreeHash"`
 	ErrorMessage    string `json:"error,omitempty"`
 	UpdatedAtUnixMs int64  `json:"updatedAtUnixMs"`
-	// Warnings lets `stebe xcode-phase` repeat them when the output is already in sync.
-	Warnings []string `json:"warnings,omitempty"`
+	// HostOptions and Warnings let `stebe xcode-phase` decide whether the output still matches its request.
+	HostOptions *HostOptions `json:"hostOptions,omitempty"`
+	Warnings    []string     `json:"warnings,omitempty"`
 }
 
 // ResolveDefaultOutputDirectory computes `<appDir>/.stebe-out` (or `<parent>/.stebe-out` when `<appDir>` is an `.xcodeproj` / `project.xcproj`).
@@ -99,6 +102,9 @@ func writeExternalBuildStatus(absOutDir string, st ExternalBuildStatusFile) {
 // BuildApplicationArtifacts compiles an untouched SwiftUI application + scenarios into an isolated
 // staging directory and atomically swaps the published output bundle on success.
 func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicationResult, retErr error) {
+	if err := opts.Host.validate(); err != nil {
+		return nil, err
+	}
 	timer := newStageTimer()
 	absAppDir, isProjTarget, _, err := analyzer.InspectTargetInputPath(opts.AppDirectory)
 	if err != nil {
@@ -278,6 +284,7 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 		BuildID:         buildID,
 		SourceTreeHash:  sourceHash,
 		UpdatedAtUnixMs: nowMs,
+		HostOptions:     &opts.Host,
 		Warnings:        res.Warnings,
 	})
 

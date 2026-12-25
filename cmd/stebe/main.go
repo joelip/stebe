@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/joshp123/stebe/internal/analyzer"
 	"github.com/joshp123/stebe/internal/builder"
 	"github.com/joshp123/stebe/internal/server"
+	"github.com/joshp123/stebe/internal/xcodehost"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -58,11 +60,34 @@ func runStebeCLI(args []string) int {
 
 func printStebeUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
-  stebe build <appDirOrXcodeproj> [--out <outDir>] [--skip-render] [--exporter <script>]
-  stebe xcode-phase [<appDirOrXcodeproj>] [--out <outDir>]
+  stebe build <appDirOrXcodeproj> [--out <outDir>] [--skip-render] [--exporter <script>] [engine options]
+  stebe xcode-phase [<appDirOrXcodeproj>] [--out <outDir>] [engine options]
   stebe map <appDirOrXcodeproj> [--out <outDir>]
   stebe impact <appDirOrXcodeproj> <symbol> [--out <outDir>]
-  stebe serve <appDirOrXcodeproj> [--out <outDir>] [--listen 0.0.0.0:7890] [--canvas-dir <dir>] [--skip-render]`)
+  stebe serve <appDirOrXcodeproj> [--out <outDir>] [--listen 0.0.0.0:7890] [--canvas-dir <dir>] [--skip-render] [engine options]
+
+Targets can be a directory, an .xcodeproj or an .xcworkspace.
+
+Engine options:
+  --engine auto|swiftui|xcode   auto uses swiftui for SwiftUI apps it can compile, and xcode for UIKit and the rest
+  --scheme <name>               Scheme to build (xcode engine)
+  --configuration <name>        Build configuration, Debug by default (xcode engine)
+  --xcodebuild-arg <arg>        Extra xcodebuild argument, repeatable (xcode engine)`)
+}
+
+var hostValueFlags = []string{"engine", "scheme", "configuration", "xcodebuild-arg"}
+
+// addHostFlags registers the engine options shared by build, xcode-phase and serve.
+func addHostFlags(fs *flag.FlagSet) *builder.HostOptions {
+	host := &builder.HostOptions{}
+	fs.StringVar((*string)(&host.Engine), "engine", "auto", "Build engine: auto, swiftui or xcode")
+	fs.StringVar(&host.Scheme, "scheme", "", "Scheme for the xcode engine")
+	fs.StringVar(&host.Configuration, "configuration", "", "Build configuration for the xcode engine")
+	fs.Func("xcodebuild-arg", "Extra xcodebuild argument (repeatable)", func(v string) error {
+		host.XcodebuildArgs = append(host.XcodebuildArgs, v)
+		return nil
+	})
+	return host
 }
 
 func splitPositionalAndFlagArgs(args []string, valueFlags map[string]bool) (positionals []string, flagArgs []string) {
@@ -70,7 +95,7 @@ func splitPositionalAndFlagArgs(args []string, valueFlags map[string]bool) (posi
 		arg := args[i]
 		if strings.HasPrefix(arg, "-") {
 			flagArgs = append(flagArgs, arg)
-			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
+			if !strings.Contains(arg, "=") && (valueFlags[arg] || slices.Contains(hostValueFlags, strings.TrimLeft(arg, "-"))) && i+1 < len(args) {
 				i++
 				flagArgs = append(flagArgs, args[i])
 			}
@@ -90,6 +115,7 @@ func runBuildCommand(args []string) int {
 	outDir := fs.String("out", "", "Output directory for Protobuf bundle, HTML fragments, and PNG contact sheet")
 	skipRender := fs.Bool("skip-render", false, "Emit static SwiftSyntax AST graph only without Catalyst rendering")
 	exporter := fs.String("exporter", "", "Optional explicit path to StebeLayerExporter run_exporter.sh")
+	host := addHostFlags(fs)
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
@@ -107,6 +133,7 @@ func runBuildCommand(args []string) int {
 		OutputDirectory:    *outDir,
 		SkipRender:         *skipRender,
 		ExporterScriptPath: *exporter,
+		Host:               *host,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "stebe build failed: %v\n", err)
@@ -115,6 +142,9 @@ func runBuildCommand(args []string) int {
 
 	fmt.Printf("Stebe build complete (%s)\n", res.BuildID)
 	fmt.Printf("  App:           %s (%s)\n", res.Graph.AppDisplayName, res.Graph.AppIdentifier)
+	if res.Engine != "" {
+		fmt.Printf("  Engine:        %s\n", res.Engine)
+	}
 	fmt.Printf("  Output:        %s\n", res.OutputDirectory)
 	fmt.Printf("  Graph:         %d regions, %d screens, %d edges, %d flows, %d/%d AST branches hit, %d reusable components, %d unverified boundaries\n",
 		len(res.Graph.Regions), len(res.Graph.ScreenSites), len(res.Graph.TransitionEdges),
@@ -139,9 +169,13 @@ func runBuildCommand(args []string) int {
 }
 
 func runXcodePhaseCommand(args []string) int {
+	if os.Getenv(xcodehost.InsideBuildEnv) != "" {
+		return 0 // This build phase belongs to a build that Stebe itself started.
+	}
 	pos, flagArgs := splitPositionalAndFlagArgs(args, map[string]bool{"--out": true, "-out": true})
 	fs := flag.NewFlagSet("xcode-phase", flag.ContinueOnError)
 	outDir := fs.String("out", "", "Optional output directory")
+	host := addHostFlags(fs)
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
@@ -172,7 +206,7 @@ func runXcodePhaseCommand(args []string) int {
 	if curHash, hErr := analyzer.ComputeSourceTreeHash(absTarget); hErr == nil && curHash != "" {
 		if rawPb, rErr := os.ReadFile(filepath.Join(absOut, "application_screen_graph.pb")); rErr == nil {
 			var g stebev1.ApplicationScreenGraph
-			if proto.Unmarshal(rawPb, &g) == nil && g.SourceTreeHash == curHash && len(g.RenderedFragments) > 0 {
+			if proto.Unmarshal(rawPb, &g) == nil && g.SourceTreeHash == curHash && len(g.RenderedFragments) > 0 && builder.WasBuiltWith(absOut, *host) {
 				fmt.Printf("stebe xcode-phase: bundle already in sync (%s, hash %s)\n", g.BuildId, curHash)
 				for _, w := range builder.PublishedWarnings(absOut) {
 					fmt.Printf("stebe xcode-phase: warning: %s\n", w)
@@ -242,6 +276,7 @@ func runServeCommand(args []string) int {
 	canvasDir := fs.String("canvas-dir", "", "Directory containing decoupled canvas/ web assets")
 	skipRender := fs.Bool("skip-render", false, "Serve static AST graph without Catalyst rendering")
 	exporter := fs.String("exporter", "", "Optional explicit path to StebeLayerExporter run_exporter.sh")
+	host := addHostFlags(fs)
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
@@ -259,6 +294,7 @@ func runServeCommand(args []string) int {
 		CanvasDirectory:    *canvasDir,
 		SkipRender:         *skipRender,
 		ExporterScriptPath: *exporter,
+		Host:               *host,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "stebe serve failed: %v\n", err)

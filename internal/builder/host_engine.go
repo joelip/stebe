@@ -8,16 +8,59 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/joshp123/stebe/internal/analyzer"
 	"github.com/joshp123/stebe/internal/hostpool"
+	"github.com/joshp123/stebe/internal/xcodehost"
 )
+
+// Engine names how the app under export is compiled.
+type Engine string
+
+const (
+	// EngineAuto uses EngineSwiftUI for SwiftUI apps it can compile and EngineXcode for everything else.
+	EngineAuto Engine = "auto"
+	// EngineSwiftUI compiles an instrumented copy of the sources, which adds view, button and branch identity.
+	EngineSwiftUI Engine = "swiftui"
+	// EngineXcode builds with xcodebuild and injects StebeKit. It supports UIKit and any project Xcode can build.
+	EngineXcode Engine = "xcode"
+)
+
+// HostOptions selects and configures the engine that compiles the app.
+type HostOptions struct {
+	Engine         Engine
+	Scheme         string
+	Configuration  string
+	XcodebuildArgs []string
+}
+
+func (o HostOptions) validate() error {
+	switch o.Engine {
+	case "", EngineAuto, EngineXcode:
+		return nil
+	case EngineSwiftUI:
+		if o.Scheme != "" || o.Configuration != "" || len(o.XcodebuildArgs) > 0 {
+			return errors.New("--scheme, --configuration and --xcodebuild-arg need --engine xcode")
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown engine %q (use auto, swiftui or xcode)", o.Engine)
+}
 
 // publishedStatus reads build_status.json of an earlier build.
 func publishedStatus(absOutDir string) (status ExternalBuildStatusFile, ok bool) {
 	raw, err := os.ReadFile(filepath.Join(absOutDir, "build_status.json"))
 	return status, err == nil && json.Unmarshal(raw, &status) == nil && status.Status == "ok"
+}
+
+// WasBuiltWith reports whether the published output came from the same engine options.
+func WasBuiltWith(absOutDir string, host HostOptions) bool {
+	status, ok := publishedStatus(absOutDir)
+	return ok && status.HostOptions != nil && reflect.DeepEqual(*status.HostOptions, host)
 }
 
 // PublishedWarnings returns the warnings of the build that made the published output.
@@ -34,7 +77,7 @@ func exportApp(opts BuildApplicationOptions, absAppDir, stagingDir, astPath stri
 	ctx, cancel := context.WithTimeout(opts.context(), exportTimeout)
 	defer cancel()
 
-	spec, err := buildSwiftUIHost(ctx, opts, absAppDir, stagingDir, astPath, res)
+	spec, canFallBack, err := buildHost(ctx, opts, absAppDir, stagingDir, astPath, res)
 	if err != nil {
 		return err
 	}
@@ -46,6 +89,22 @@ func exportApp(opts BuildApplicationOptions, absAppDir, stagingDir, astPath stri
 
 	rendersDir := filepath.Join(stagingDir, "renders")
 	run, err := hostpool.Run(ctx, hostpool.Options{Host: *spec, RendersDir: rendersDir, AstReportPath: astPath})
+	if err != nil && canFallBack && ctx.Err() == nil {
+		res.Warnings = append(res.Warnings, "the app did not run with the swiftui engine, so xcodebuild was used; pass --engine xcode to skip the first attempt: "+firstErrorLine(err))
+		for _, dir := range []string{rendersDir, filepath.Join(stagingDir, "host")} {
+			if err := os.RemoveAll(dir); err != nil {
+				return err
+			}
+		}
+		if err := os.MkdirAll(rendersDir, 0o755); err != nil {
+			return err
+		}
+		swiftUIErr := err
+		if spec, err = buildXcodeHost(ctx, opts, absAppDir, stagingDir, res); err != nil {
+			return errors.Join(swiftUIErr, err)
+		}
+		run, err = hostpool.Run(ctx, hostpool.Options{Host: *spec, RendersDir: rendersDir, AstReportPath: astPath})
+	}
 	if err != nil {
 		return err
 	}
@@ -101,6 +160,79 @@ func addToManifest(manifest json.RawMessage, failures []hostpool.RenderFailure) 
 	return json.Marshal(fields)
 }
 
+// buildHost also reports whether the xcode engine can still take over if the host does not run.
+func buildHost(ctx context.Context, opts BuildApplicationOptions, absAppDir, stagingDir, astPath string, res *BuildApplicationResult) (*hostpool.HostSpec, bool, error) {
+	engine := opts.Host.Engine
+	fallback := false
+	if engine == "" || engine == EngineAuto {
+		engine, fallback = chooseEngine(opts, absAppDir)
+	}
+	if engine == EngineSwiftUI {
+		spec, err := buildSwiftUIHost(ctx, opts, absAppDir, stagingDir, astPath, res)
+		if err == nil || !fallback {
+			res.Engine = EngineSwiftUI
+			return spec, fallback, err
+		}
+		res.Warnings = append(res.Warnings, "the swiftui engine could not compile this app, so xcodebuild was used; pass --engine xcode to skip the first attempt: "+firstErrorLine(err))
+	}
+	spec, err := buildXcodeHost(ctx, opts, absAppDir, stagingDir, res)
+	return spec, false, err
+}
+
+func buildXcodeHost(ctx context.Context, opts BuildApplicationOptions, absAppDir, stagingDir string, res *BuildApplicationResult) (*hostpool.HostSpec, error) {
+	res.Engine = EngineXcode
+	if _, hasScenarios := scanSources(absAppDir); hasScenarios {
+		res.Warnings = append(res.Warnings, "StebeApplicationScenarios only works with the swiftui engine, so only the default launch was explored")
+	}
+	kitScript := analyzer.ResolveRepoScriptPath(absAppDir, filepath.Join("swift", "StebeLayerExporter", "build_kit.sh"))
+	if kitScript == "" {
+		return nil, errors.New("swift/StebeLayerExporter/build_kit.sh not found")
+	}
+	return xcodehost.Build(ctx, xcodehost.Options{
+		Target:        absAppDir,
+		Scheme:        opts.Host.Scheme,
+		Configuration: opts.Host.Configuration,
+		ExtraArgs:     opts.Host.XcodebuildArgs,
+		KitScript:     kitScript,
+		StageDir:      filepath.Join(stagingDir, "host"),
+	})
+}
+
+var swiftUIAppRe = regexp.MustCompile(`@main\s+(?:@\w+(?:\([^)]*\))?\s+|public\s+|final\s+)*struct\s+\w+\s*:[^{]*\bApp\b`)
+
+var scenariosRe = regexp.MustCompile(`(?:struct|class|extension)\s+\w+\s*:[^{]*\bStebeApplicationScenarios\b`)
+
+// chooseEngine also reports whether the xcode engine can take over when the SwiftUI engine fails.
+func chooseEngine(opts BuildApplicationOptions, absAppDir string) (Engine, bool) {
+	if opts.ExporterScriptPath != "" {
+		return EngineSwiftUI, false
+	}
+	if _, err := xcodehost.FindContainer(absAppDir); err != nil {
+		return EngineSwiftUI, false
+	}
+	if filepath.Ext(absAppDir) == ".xcworkspace" || opts.Host.Scheme != "" || opts.Host.Configuration != "" || len(opts.Host.XcodebuildArgs) > 0 {
+		return EngineXcode, false
+	}
+	if isSwiftUI, hasScenarios := scanSources(absAppDir); isSwiftUI || hasScenarios {
+		return EngineSwiftUI, true
+	}
+	return EngineXcode, false
+}
+
+func scanSources(absAppDir string) (isSwiftUI, hasScenarios bool) {
+	_ = analyzer.WalkApplicationSwiftFiles(absAppDir, func(path string) error {
+		if raw, err := os.ReadFile(path); err == nil {
+			isSwiftUI = isSwiftUI || swiftUIAppRe.Match(raw)
+			hasScenarios = hasScenarios || scenariosRe.Match(raw)
+		}
+		if isSwiftUI && hasScenarios {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return isSwiftUI, hasScenarios
+}
+
 // buildSwiftUIHost runs `run_exporter.sh`, or the script given with `--exporter`. A script that writes no
 // `host.json` must write the runtime and render manifests itself.
 func buildSwiftUIHost(ctx context.Context, opts BuildApplicationOptions, absAppDir, stagingDir, astPath string, res *BuildApplicationResult) (*hostpool.HostSpec, error) {
@@ -137,4 +269,14 @@ func buildSwiftUIHost(ctx context.Context, opts BuildApplicationOptions, absAppD
 		return nil, fmt.Errorf("parse host.json: %w", err)
 	}
 	return &spec, nil
+}
+
+func firstErrorLine(err error) string {
+	lines := strings.Split(err.Error(), "\n")
+	for _, l := range lines {
+		if strings.Contains(l, "error:") {
+			return strings.TrimSpace(l)
+		}
+	}
+	return lines[len(lines)-1]
 }

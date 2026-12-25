@@ -32,6 +32,7 @@ enum HostSession {
         in scene: UIWindowScene
     ) {
         let stage = RenderStage(windowScene: scene)
+        InjectedApplication.stageWindow = stage.window
         if ProcessInfo.processInfo.environment["STEBE_ROLE"] == "worker" {
             serve(app, isInjected: isInjected, on: stage)
         } else {

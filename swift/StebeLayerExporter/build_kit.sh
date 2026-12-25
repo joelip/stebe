@@ -31,6 +31,7 @@ mkdir -p "$TMP/obj" "$TMP/out/run"
 
 clang_ios() { xcrun --sdk iphoneos clang -isysroot "$SDK_PATH" -target "$TARGET_TRIPLE" "$@"; }
 
+clang_ios -c "$SCRIPT_DIR/InjectedHostConstructor.c" -o "$TMP/obj/constructor.o" &
 clang_ios -fobjc-arc -O2 -c "$SCRIPT_DIR/SimlessTouchInjector.m" -o "$TMP/obj/touch.o" &
 clang_ios -fobjc-arc -O2 -c "$SCRIPT_DIR/HeadlessUIKitOverrides.m" -o "$TMP/obj/overrides.o" &
 # dyld initialises this library before UIKit, so the sandbox is in place before UIKit reads preferences.

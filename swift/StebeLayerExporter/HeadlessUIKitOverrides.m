@@ -207,6 +207,34 @@ void stebe_isolate_webkit_if_loaded(void) {
     }));
 }
 
+// The injected host shows an app's root view controller in Stebe's own window. The app keeps its window and
+// often swaps the root later (login to home, onboarding to home), so those windows forward to the stage.
+
+static NSHashTable<UIWindow *> *g_app_windows;
+static __weak UIWindow *g_stage_window;
+
+void stebe_forward_window_roots(NSArray<UIWindow *> *windows, UIWindow *stage) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL set = @selector(setRootViewController:), get = @selector(rootViewController);
+        stebe_replace(UIWindow.class, set, ^id(IMP original) {
+            return ^(UIWindow *window, UIViewController *controller) {
+                UIWindow *target = [g_app_windows containsObject:window] && g_stage_window != nil ? g_stage_window : window;
+                ((void (*)(id, SEL, id))original)(target, set, controller);
+            };
+        });
+        stebe_replace(UIWindow.class, get, ^id(IMP original) {
+            return ^UIViewController *(UIWindow *window) {
+                UIWindow *target = [g_app_windows containsObject:window] && g_stage_window != nil ? g_stage_window : window;
+                return ((id (*)(id, SEL))original)(target, get);
+            };
+        });
+    });
+    g_stage_window = stage;
+    g_app_windows = [NSHashTable weakObjectsHashTable];
+    for (UIWindow *window in windows) [g_app_windows addObject:window];
+}
+
 // Display links that app code runs. Spring libraries and hand-written animations use them, and Core
 // Animation knows nothing about those, so the settler asks here whether one is still running.
 
