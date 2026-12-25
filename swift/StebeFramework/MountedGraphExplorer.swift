@@ -1616,7 +1616,7 @@ public final class MountedGraphExplorer {
         // Foreground control trait skeleton: captures selection (`isSelected`) and enablement (`isEnabled`) changes
         // (e.g. selecting an answer choice enabling "Check", or switching a custom pill filter like "Browse" / "Saved")
         // without exploding on pure numeric count increments!
-        let tabBarFrame = sheetDepth == 0 ? tabVC.map { $0.tabBar.convert($0.tabBar.bounds, to: window) } : nil
+        let tabBarFrame = sheetDepth == 0 ? tabVC.flatMap { Self.tabBarView(of: $0) }.map { $0.convert($0.bounds, to: window) } : nil
         let fgButtons = visibleElements.filter { node in
             guard node.isButton else { return false }
             if let tbf = tabBarFrame, tbf.insetBy(dx: 0, dy: -2).contains(CGPoint(x: node.frame.midX, y: node.frame.midY)) {
@@ -2098,7 +2098,7 @@ public final class MountedGraphExplorer {
             let drivenControls: [UIView] = isUIKitScreen ? switches + steppers : []
             let drivenFrames = drivenControls.map { $0.convert($0.bounds, to: window) }
             let tabBarFrame = snapshot.sheetDepth == 0
-                ? tabVC.map { $0.tabBar.convert($0.tabBar.bounds, to: window) }
+                ? tabVC.flatMap { Self.tabBarView(of: $0) }.map { $0.convert($0.bounds, to: window) }
                 : nil
 
             var ordinalCounter: [String: Int] = [:]
@@ -2257,7 +2257,7 @@ public final class MountedGraphExplorer {
 
         // 8. Root UITabBarController tab switches (when no modal sheet is up)
         if snapshot.sheetDepth == 0, let tab = tabVC, let items = tab.tabBar.items, items.count > 1 {
-            let bar = tab.tabBar
+            let bar = Self.tabBarView(of: tab)
             let tabBarRect = bar.convert(bar.bounds, to: window)
             let tabNodes = Self.collectAccessibilityNodes(in: bar, window: window)
             let itemW = tabBarRect.width / CGFloat(items.count)
@@ -2289,6 +2289,19 @@ public final class MountedGraphExplorer {
 
     // MARK: - Executing Semantic `ReplayStep`s
 
+    /// The bar that shows the tabs. On iPad it floats at the top and is not the controller's `tabBar`.
+    private static func tabBarView(of tab: UITabBarController) -> UIView {
+        func floatingBar(in view: UIView, depth: Int) -> UIView? {
+            for subview in view.subviews where !subview.isHidden {
+                if String(describing: type(of: subview)).hasSuffix("FloatingTabBar") { return subview }
+                if depth > 0, let found = floatingBar(in: subview, depth: depth - 1) { return found }
+            }
+            return nil
+        }
+        guard tab.traitCollection.userInterfaceIdiom == .pad else { return tab.tabBar }
+        return floatingBar(in: tab.view, depth: 2) ?? tab.tabBar
+    }
+
     /// Returns false when the control does not exist in the current UI.
     private static func executeSingleStep(_ step: ReplayStep, in window: UIWindow) -> Bool {
         guard let fgVC = resolveForegroundVC(in: window), let fgView = fgVC.view, let rootVC = window.rootViewController else { return false }
@@ -2315,6 +2328,13 @@ public final class MountedGraphExplorer {
                 if !matched.object.accessibilityActivate() {
                     tapWindowPoint(CGPoint(x: matched.frame.midX, y: matched.frame.midY), in: window)
                 }
+                return true
+            }
+            // The bar at the top of an iPad has no buttons that can be activated.
+            if tabBarView(of: tab) !== tab.tabBar, tab.tabs.indices.contains(index) {
+                let previous = tab.selectedTab
+                tab.selectedTab = tab.tabs[index]
+                tab.delegate?.tabBarController?(tab, didSelectTab: tab.tabs[index], previousTab: previous)
                 return true
             }
             guard index >= 0, let controllers = tab.viewControllers, index < controllers.count else { return false }

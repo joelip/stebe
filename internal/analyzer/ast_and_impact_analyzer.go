@@ -229,19 +229,21 @@ type RuntimeScenarioRecord struct {
 }
 
 type DerivedRuntimeManifest struct {
-	SchemaVersion       int                           `json:"schemaVersion"`
-	AppIdentifier       string                        `json:"appIdentifier"`
-	AppDisplayName      string                        `json:"appDisplayName"`
-	DefaultScenarioID   string                        `json:"defaultScenarioId"`
-	LockedAppearance    string                        `json:"lockedAppearance"`
-	HitExplorationLimit bool                          `json:"hitExplorationLimit"`
-	ExecutedBranchIDs   []string                      `json:"executedBranchIds"`
-	Regions             []RuntimeRegionRecord         `json:"regions"`
-	ScreenSites         []RuntimeScreenSiteRecord     `json:"screenSites"`
-	TransitionEdges     []RuntimeTransitionEdgeRecord `json:"transitionEdges"`
-	NamedFlows          []RuntimeNamedFlowRecord      `json:"namedFlows"`
-	Scenarios           []RuntimeScenarioRecord       `json:"scenarios"`
-	UnverifiedSites     []RuntimeUnverifiedSiteRecord `json:"unverifiedSites"`
+	SchemaVersion       int    `json:"schemaVersion"`
+	AppIdentifier       string `json:"appIdentifier"`
+	AppDisplayName      string `json:"appDisplayName"`
+	DefaultScenarioID   string `json:"defaultScenarioId"`
+	LockedAppearance    string `json:"lockedAppearance"`
+	HitExplorationLimit bool   `json:"hitExplorationLimit"`
+	// Device is "iphone" or "ipad". The builder adds it.
+	Device            string                        `json:"device"`
+	ExecutedBranchIDs []string                      `json:"executedBranchIds"`
+	Regions           []RuntimeRegionRecord         `json:"regions"`
+	ScreenSites       []RuntimeScreenSiteRecord     `json:"screenSites"`
+	TransitionEdges   []RuntimeTransitionEdgeRecord `json:"transitionEdges"`
+	NamedFlows        []RuntimeNamedFlowRecord      `json:"namedFlows"`
+	Scenarios         []RuntimeScenarioRecord       `json:"scenarios"`
+	UnverifiedSites   []RuntimeUnverifiedSiteRecord `json:"unverifiedSites"`
 }
 
 // LoadTargetConfig loads `<appDir>/stebe_target.json` if present.
@@ -654,32 +656,7 @@ func AssembleApplicationScreenGraph(
 		BuiltAtUnixMs:    builtAtUnixMs,
 		RenderBackend:    renderBackend,
 		LockedAppearance: lockedAppearance,
-		DeviceProfiles: []*stebev1.DeviceHardwareProfile{
-			{
-				ProfileId:       "iphone-17-pro",
-				DisplayName:     "iPhone 17 Pro",
-				LogicalWidthPt:  402,
-				LogicalHeightPt: 874,
-				PixelScale:      3.0,
-				CornerRadiusPt:  55,
-				SafeAreaInsetsPt: &stebev1.EdgeInsetsPoints{
-					Top: 62, Leading: 0, Bottom: 34, Trailing: 0,
-				},
-				TopCutoutKind: "dynamic_island",
-			},
-			{
-				ProfileId:       "iphone-12-mini",
-				DisplayName:     "iPhone 12 mini",
-				LogicalWidthPt:  375,
-				LogicalHeightPt: 812,
-				PixelScale:      3.0,
-				CornerRadiusPt:  44,
-				SafeAreaInsetsPt: &stebev1.EdgeInsetsPoints{
-					Top: 50, Leading: 0, Bottom: 34, Trailing: 0,
-				},
-				TopCutoutKind: "notch",
-			},
-		},
+		DeviceProfiles:   deviceProfiles(runtime != nil && runtime.Device == "ipad"),
 		DynamicTypePresets: []*stebev1.DynamicTypePreset{
 			{PresetId: "default", DisplayName: "Default (100%)"},
 			{PresetId: "accessibility_large", DisplayName: "Large Text (AX1)"},

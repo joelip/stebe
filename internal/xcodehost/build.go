@@ -126,7 +126,22 @@ func Build(ctx context.Context, opts Options) (*hostpool.HostSpec, error) {
 			"STEBE_INJECTED":      "1",
 			"STEBE_APP_BUNDLE_ID": bundleID,
 		},
+		DeviceFamilies: deviceFamilies(app),
 	}, nil
+}
+
+func deviceFamilies(app string) (families []int) {
+	info, err := readPlist(filepath.Join(app, "Info.plist"))
+	if err != nil {
+		return nil
+	}
+	values, _ := info["UIDeviceFamily"].([]any)
+	for _, v := range values {
+		if f, ok := v.(float64); ok {
+			families = append(families, int(f))
+		}
+	}
+	return families
 }
 
 // workspaceFor returns the workspace next to a project that includes it, because such a project often depends

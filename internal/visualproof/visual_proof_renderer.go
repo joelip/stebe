@@ -490,7 +490,7 @@ func selectEntriesForChromeProof(
 }
 
 // isPrimaryDevice reports whether a build explored the app on this device.
-func isPrimaryDevice(id string) bool { return id == "iphone-17-pro" }
+func isPrimaryDevice(id string) bool { return id == "iphone-17-pro" || id == "ipad-pro-11" }
 
 func variantDistance(e RenderManifestEntry) int {
 	distance := 0
@@ -523,6 +523,9 @@ func buildAllScreensContactSheet(rendersDir string, screens []ScreenParityResult
 
 	cellW := 300
 	cellH := 652
+	if len(selected) > 0 && strings.HasPrefix(selected[0].DeviceProfileID, "ipad") {
+		cellW = 449
+	}
 	headerH := 52
 	pad := 28
 	titleBarH := 64
@@ -579,7 +582,13 @@ func buildAllScreensContactSheet(rendersDir string, screens []ScreenParityResult
 		if err != nil {
 			return
 		}
-		draw.Draw(canvas, image.Rect(x, y+headerH, x+cellW, y+headerH+cellH), resizeBilinear(img, cellW, cellH), image.Point{}, draw.Src)
+		// Landscape renders keep their shape. The small rounding differences of the others are stretched away.
+		w, h := cellW, cellH
+		if b := img.Bounds(); b.Dx() > b.Dy() {
+			h = cellW * b.Dy() / b.Dx()
+		}
+		top := y + headerH + (cellH-h)/2
+		draw.Draw(canvas, image.Rect(x, top, x+w, top+h), resizeBilinear(img, w, h), image.Point{}, draw.Src)
 	}
 	var wg sync.WaitGroup
 	for idx, s := range selected {
@@ -677,6 +686,10 @@ func shortDevice(id string) string {
 		return "12mini"
 	case "iphone-13-mini":
 		return "13mini"
+	case "ipad-pro-11":
+		return "iPad11"
+	case "ipad-pro-13-landscape":
+		return "iPad13 landscape"
 	default:
 		return id
 	}

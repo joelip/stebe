@@ -92,7 +92,7 @@ public enum InvisibleCatalystHost {
     /// Finishes UIKit transitions synchronously. See `HeadlessUIKitOverrides.m`.
     nonisolated public static func installNonAnimatedTransitions() { stebeInstallNonAnimatedTransitions() }
 
-    /// Reports the simulated phone through `UIScreen.main.bounds` and `UIDevice.current.userInterfaceIdiom`.
+    /// Reports the simulated phone or iPad through `UIScreen.main.bounds` and `UIDevice.current.userInterfaceIdiom`.
     nonisolated public static func installPhoneEnvironment() { stebeInstallPhoneEnvironment() }
 
     nonisolated static func setPhoneBounds(width: Double, height: Double) { stebeSetPhoneBounds(width, height) }

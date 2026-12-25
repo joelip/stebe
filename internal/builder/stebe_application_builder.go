@@ -63,6 +63,8 @@ type BuildApplicationResult struct {
 	InspectedRenderedBoxSets int
 	PublishedSnapshot        bool
 	Engine                   Engine
+	Device                   Device
+	AlsoRunsOnIpad           bool
 	// Warnings lists renders that are missing or uncertain. The build still succeeds.
 	Warnings []string
 }

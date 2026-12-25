@@ -1,7 +1,7 @@
 // Architectural App-Tree layout and obstacle-free orthogonal connector router.
 //
 // Design invariants:
-//   1. One SwiftUI screen struct = one clean iPhone card on the tree (no duplicate micro-state phone towers).
+//   1. One SwiftUI screen struct = one clean device card on the tree (no duplicate micro-state phone towers).
 //   2. Root TabView apps display a top TabView root bus feeding Tier 0 tabs, with presented sheets and
 //      pushed detail screens aligned beneath their caller tabs by barycenter.
 //   3. Navigation-stack apps and focused flows lay out left-to-right as a balanced layered DAG with
@@ -9,10 +9,10 @@
 //   4. All connectors route orthogonally with smooth rounded 90-degree corners through dedicated
 //      interval-colored gutter tracks so lines never cross through or behind phone frames.
 
-export function adaptTriggerFrameToDevice(framePt, deviceProfile) {
+export function adaptTriggerFrameToDevice(framePt, deviceProfile, exploredProfile) {
   if (!framePt) return null;
-  const baseW = 402;
-  const baseH = 874;
+  const baseW = exploredProfile?.logicalWidthPt || 402;
+  const baseH = exploredProfile?.logicalHeightPt || 874;
   const logicalW = deviceProfile?.logicalWidthPt || baseW;
   const logicalH = deviceProfile?.logicalHeightPt || baseH;
   if (Math.abs(logicalW - baseW) < 1 && Math.abs(logicalH - baseH) < 1) {
@@ -28,7 +28,7 @@ export function adaptTriggerFrameToDevice(framePt, deviceProfile) {
   if (framePt.y >= baseH - 110) {
     y = logicalH - (baseH - framePt.y);
   } else if (framePt.y <= 118) {
-    const baseTop = 62;
+    const baseTop = exploredProfile?.safeAreaInsetsPt?.top || 62;
     const targetTop = deviceProfile?.safeAreaInsetsPt?.top || 50;
     y = Math.max(4, framePt.y + (targetTop - baseTop));
   } else {

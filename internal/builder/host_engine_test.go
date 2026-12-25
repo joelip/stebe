@@ -48,7 +48,7 @@ func TestHostOptionsValidate(t *testing.T) {
 }
 
 func TestRenderFailuresAreListedAsUnverified(t *testing.T) {
-	out, err := addToManifest(json.RawMessage(`{"unverifiedSites":[],"other":1}`), []hostpool.RenderFailure{{ScreenSiteID: "home", StateID: "empty", Reason: "crashed"}})
+	out, err := addToManifest(json.RawMessage(`{"unverifiedSites":[],"other":1}`), DeviceIpad, []hostpool.RenderFailure{{ScreenSiteID: "home", StateID: "empty", Reason: "crashed"}})
 	if err != nil {
 		t.Fatal(err)
 	}

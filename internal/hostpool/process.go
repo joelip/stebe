@@ -19,6 +19,8 @@ type HostSpec struct {
 	Executable      string            `json:"executable"`
 	InsertLibraries []string          `json:"insertLibraries"`
 	Environment     map[string]string `json:"environment"`
+	// DeviceFamilies is the app's TARGETED_DEVICE_FAMILY, or empty if it is not known.
+	DeviceFamilies []int `json:"deviceFamilies"`
 }
 
 // message mirrors `HostWire.Envelope` in HostWireProtocol.swift. Swift requires every key to be present.

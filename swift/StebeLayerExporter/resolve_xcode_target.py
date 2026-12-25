@@ -229,6 +229,26 @@ def folder_bundle_resources(folder: pathlib.Path, excluded: set[str]) -> list[di
     return found
 
 
+def parse_device_families(raw) -> list[int]:
+    """`1,2` means iPhone and iPad. The result is empty if the setting is missing or uses a variable."""
+    parts = raw if isinstance(raw, list) else str(raw or "").split(",")
+    return [int(str(p).strip()) for p in parts if str(p).strip().isdigit()]
+
+
+def xcconfig_setting(path: pathlib.Path, name: str, depth: int = 0) -> str:
+    """The last value of a setting in an .xcconfig file and the files it includes."""
+    value = ""
+    if depth > 8 or not path.is_file():
+        return value
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.split("//")[0].strip()
+        if include := re.match(r'#include\??\s+"([^"]+)"', line):
+            value = xcconfig_setting(path.parent / include.group(1), name, depth + 1) or value
+        elif setting := re.match(rf"{name}\s*=\s*(.*)", line):
+            value = setting.group(1).strip()
+    return value
+
+
 def merge_bundle_resources(*lists: list[dict]) -> list[dict]:
     by_rel = {}
     for entry in (e for entries in lists for e in entries):
@@ -250,6 +270,22 @@ def pbx_locator(objects: dict, srcroot: pathlib.Path):
         return location(parents[oid]) / path
 
     return location
+
+
+def pbx_device_families(objects: dict, root_obj: dict, app_target: dict, srcroot: pathlib.Path) -> list[int]:
+    location = pbx_locator(objects, srcroot)
+    # Target settings win over project settings, and settings in the project file win over an .xcconfig file.
+    for owner in (app_target, root_obj):
+        cfgs = [objects[c] for c in objects.get(owner.get("buildConfigurationList"), {}).get("buildConfigurations", []) if c in objects]
+        cfg = next((c for c in cfgs if c.get("name") == "Debug"), cfgs[0] if cfgs else {})
+        value = cfg.get("buildSettings", {}).get("TARGETED_DEVICE_FAMILY")
+        if not value and cfg.get("baseConfigurationReferenceAnchor"):
+            value = xcconfig_setting(location(cfg["baseConfigurationReferenceAnchor"]) / cfg.get("baseConfigurationReferenceRelativePath", ""), "TARGETED_DEVICE_FAMILY")
+        elif not value and cfg.get("baseConfigurationReference"):
+            value = xcconfig_setting(location(cfg["baseConfigurationReference"]), "TARGETED_DEVICE_FAMILY")
+        if value:
+            return parse_device_families(value)
+    return []
 
 
 def pbx_phase_bundle_resources(objects: dict, app_target: dict, srcroot: pathlib.Path) -> list[dict]:
@@ -412,6 +448,7 @@ def parse_pbxproj(xcodeproj_path: pathlib.Path, pbxproj_file: pathlib.Path, requ
         "modules": modules,
         "assetCatalogs": asset_catalogs,
         "bundleResources": bundle_resources,
+        "deviceFamilies": pbx_device_families(objects, root_obj, app_target, srcroot),
     }
 
 
@@ -790,6 +827,7 @@ def parse_xcproj(xcodeproj_path: pathlib.Path, xcproj_file: pathlib.Path, reques
         "modules": modules,
         "assetCatalogs": asset_catalogs,
         "bundleResources": bundle_resources,
+        "deviceFamilies": parse_device_families(merged_settings.get("TARGETED_DEVICE_FAMILY")),
     }
 
 
@@ -860,6 +898,7 @@ def resolve_target(raw_input_path: str) -> dict:
         "modules": [],
         "assetCatalogs": [],
         "bundleResources": [],
+        "deviceFamilies": [],
     }
 
     if explicit_xcodeproj:

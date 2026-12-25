@@ -157,9 +157,18 @@ private enum CoreTextCaptureBridge {
     }
 }
 
+/// Time and date on the left, Wi-Fi and battery on the right.
+private func renderIpadStatusBarHtml(profile: RenderDeviceProfile, ink: String, scale: Double) -> String {
+    let w = profile.logicalWidthPt, h = profile.safeAreaInsetsPt.top
+    return """
+    <div data-stebe-status-bar="true" style="position:absolute;left:0;top:0;width:\(Int(w * scale))px;height:\(Int(h * scale))px;pointer-events:none;z-index:9000"><svg width="\(Int(w * scale))" height="\(Int(h * scale))" viewBox="0 0 \(Int(w)) \(Int(h))" style="position:absolute;left:0;top:0;overflow:visible"><text x="22" y="20.5" font-size="14" style="font-family:-apple-system,system-ui;font-weight:500" fill="\(ink)">9:41 AM&#160;&#160;Tue Jan 9</text><g transform="translate(\(w - 71),9.5)" fill="\(ink)"><path d="M0 4 C4 0 11 0 15 4" fill="none" stroke="\(ink)" stroke-width="1.8" stroke-linecap="round"/><path d="M2.8 7 C5.4 4.6 9.6 4.6 12.2 7" fill="none" stroke="\(ink)" stroke-width="1.8" stroke-linecap="round"/><circle cx="7.5" cy="10.2" r="1.5"/><rect x="21" y="0" width="25" height="12.6" rx="4"/><path d="M48 4.4 L48 8.2" stroke="\(ink)" stroke-width="1.5" stroke-linecap="round"/><text x="33.5" y="10.1" text-anchor="middle" font-size="10.5" style="font-family:-apple-system,system-ui;font-weight:700" fill="\(ink == "#ffffff" ? "#111111" : "#ffffff")">100</text></g></svg></div>
+    """
+}
+
 private func renderAuthenticIphoneStatusBarHtml(profile: RenderDeviceProfile, appearance: RenderAppearanceMode, pixelScale: CGFloat) -> String {
     guard profile.profileId != "component-specimen" else { return "" }
     let ink = appearance == .dark ? "#ffffff" : "#111111"
+    if profile.isIpad { return renderIpadStatusBarHtml(profile: profile, ink: ink, scale: Double(pixelScale)) }
     let w = profile.logicalWidthPt * Double(pixelScale)
     let barH = min(profile.safeAreaInsetsPt.top, 54.0) * Double(pixelScale)
     let scale = Double(pixelScale)
@@ -271,9 +280,39 @@ public struct RenderDeviceProfile: Codable, Sendable, Equatable {
         topCutoutKind: "none"
     )
 
-    /// The devices to render. The first one is also used to explore the app.
-    public static let rendered: [RenderDeviceProfile] = [.iphone17Pro, .iphone12Mini]
+    // Measured on the iPad Pro (M5) simulators with iPadOS 27.2. Rotation keeps the insets.
+    public static let ipadPro11 = RenderDeviceProfile(
+        profileId: "ipad-pro-11",
+        displayName: "iPad Pro 11-inch",
+        logicalWidthPt: 834,
+        logicalHeightPt: 1210,
+        pixelScale: 2.0,
+        cornerRadiusPt: 30,
+        safeAreaInsetsPt: RenderEdgeInsetsPoints(top: 32, leading: 0, bottom: 20, trailing: 0),
+        topCutoutKind: "none"
+    )
+
+    public static let ipadPro13Landscape = RenderDeviceProfile(
+        profileId: "ipad-pro-13-landscape",
+        displayName: "iPad Pro 13-inch, landscape",
+        logicalWidthPt: 1376,
+        logicalHeightPt: 1032,
+        pixelScale: 2.0,
+        cornerRadiusPt: 30,
+        safeAreaInsetsPt: RenderEdgeInsetsPoints(top: 32, leading: 0, bottom: 20, trailing: 0),
+        topCutoutKind: "none"
+    )
+
+    /// Whether this process simulates an iPad. The idiom cannot change after the app has started, so the
+    /// builder decides it for the whole build.
+    public static let simulatesIpad = ProcessInfo.processInfo.environment["STEBE_DEVICE"] == "ipad"
+
+    /// The devices to render. The first one is also used to explore the app. `deviceProfiles` in
+    /// device_profiles.go describes the same devices to the viewer.
+    public static let rendered: [RenderDeviceProfile] = simulatesIpad ? [.ipadPro11, .ipadPro13Landscape] : [.iphone17Pro, .iphone12Mini]
     public static var primary: RenderDeviceProfile { rendered[0] }
+
+    public var isIpad: Bool { profileId.hasPrefix("ipad") }
 
     public static let componentSpecimen = RenderDeviceProfile(
         profileId: "component-specimen",
@@ -3428,7 +3467,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                     hasVisibleBg = true
                 }
             }
-            let isNativeTabBar = !isRoot && (layer.delegate is UITabBar)
+            // On iPad the bar floats at the top, as a glass view inside a `_UIFloatingTabBar`.
+            let isFloatingTabBar = delegateClassName == "UIVisualEffectView"
+                && ((layer.delegate as? UIView)?.superview).map { String(describing: type(of: $0)).hasSuffix("FloatingTabBar") } ?? false
+            let isNativeTabBar = !isRoot && (layer.delegate is UITabBar || isFloatingTabBar)
             // The label of a SwiftUI `Menu` is drawn by a distance field layer, which has no readable contents.
             let isGlassMenuButton = layerClassName == "SDFLayer" && delegateClassName == "_UIInheritedView"
                 && windowFramePt.width <= window.bounds.width * 0.9 && windowFramePt.height <= 120
@@ -4334,7 +4376,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     let fullH = ProtoNumberFormatter.compact(window.bounds.height * pixelScale)
                     // UIKit does not dim the screen behind a popover, and the dimming layer of an alert is exported as it is.
                     if !containsPopover(sheetRoot), !containsDimmingLayer(sheetRoot) {
-                        parts.append("<div data-stebe-sheet-dim=\"true\" style=\"position:absolute;left:0;top:0;width:\(fullW)px;height:\(fullH)px;background:rgba(0,0,0,0.24);pointer-events:none\"></div>")
+                        parts.append("<div data-stebe-sheet-dim=\"true\" style=\"position:absolute;left:0;top:0;width:\(fullW)px;height:\(fullH)px;background:rgba(0,0,0,\(job.deviceProfile.isIpad ? "0.2" : "0.24"));pointer-events:none\"></div>")
                     }
                 }
                 parts.append(walkLayer(sub, isRoot: false, parentNodeId: parentNodeId))

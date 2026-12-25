@@ -70,17 +70,19 @@ Targets can be a directory, an .xcodeproj or an .xcworkspace.
 
 Engine options:
   --engine auto|swiftui|xcode   auto uses swiftui for SwiftUI apps it can compile, and xcode for UIKit and the rest
+  --device auto|iphone|ipad     auto uses ipad for apps that only run on iPad, and iphone for the rest
   --scheme <name>               Scheme to build (xcode engine)
   --configuration <name>        Build configuration, Debug by default (xcode engine)
   --xcodebuild-arg <arg>        Extra xcodebuild argument, repeatable (xcode engine)`)
 }
 
-var hostValueFlags = []string{"engine", "scheme", "configuration", "xcodebuild-arg"}
+var hostValueFlags = []string{"engine", "scheme", "configuration", "xcodebuild-arg", "device"}
 
 // addHostFlags registers the engine options shared by build, xcode-phase and serve.
 func addHostFlags(fs *flag.FlagSet) *builder.HostOptions {
 	host := &builder.HostOptions{}
 	fs.StringVar((*string)(&host.Engine), "engine", "auto", "Build engine: auto, swiftui or xcode")
+	fs.StringVar((*string)(&host.Device), "device", "auto", "Device to simulate: auto, iphone or ipad")
 	fs.StringVar(&host.Scheme, "scheme", "", "Scheme for the xcode engine")
 	fs.StringVar(&host.Configuration, "configuration", "", "Build configuration for the xcode engine")
 	fs.Func("xcodebuild-arg", "Extra xcodebuild argument (repeatable)", func(v string) error {
@@ -144,6 +146,17 @@ func runBuildCommand(args []string) int {
 	fmt.Printf("  App:           %s (%s)\n", res.Graph.AppDisplayName, res.Graph.AppIdentifier)
 	if res.Engine != "" {
 		fmt.Printf("  Engine:        %s\n", res.Engine)
+	}
+	if res.Device != "" {
+		var names []string
+		for _, p := range res.Graph.DeviceProfiles {
+			names = append(names, p.DisplayName)
+		}
+		hint := ""
+		if res.AlsoRunsOnIpad {
+			hint = "  (this app also runs on iPad: use --device ipad)"
+		}
+		fmt.Printf("  Devices:       %s%s\n", strings.Join(names, " + "), hint)
 	}
 	fmt.Printf("  Output:        %s\n", res.OutputDirectory)
 	fmt.Printf("  Graph:         %d regions, %d screens, %d edges, %d flows, %d/%d AST branches hit, %d reusable components, %d unverified boundaries\n",

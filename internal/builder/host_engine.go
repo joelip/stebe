@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,9 +37,13 @@ type HostOptions struct {
 	Scheme         string
 	Configuration  string
 	XcodebuildArgs []string
+	Device         Device
 }
 
 func (o HostOptions) validate() error {
+	if err := o.Device.validate(); err != nil {
+		return err
+	}
 	switch o.Engine {
 	case "", EngineAuto, EngineXcode:
 		return nil
@@ -88,6 +93,7 @@ func exportApp(opts BuildApplicationOptions, absAppDir, stagingDir, astPath stri
 	defer os.RemoveAll(filepath.Join(stagingDir, "host"))
 
 	rendersDir := filepath.Join(stagingDir, "renders")
+	device := useDevice(spec, opts.Host.Device, res)
 	run, err := hostpool.Run(ctx, hostpool.Options{Host: *spec, RendersDir: rendersDir, AstReportPath: astPath})
 	if err != nil && canFallBack && ctx.Err() == nil {
 		res.Warnings = append(res.Warnings, "the app did not run with the swiftui engine, so xcodebuild was used; pass --engine xcode to skip the first attempt: "+firstErrorLine(err))
@@ -103,13 +109,14 @@ func exportApp(opts BuildApplicationOptions, absAppDir, stagingDir, astPath stri
 		if spec, err = buildXcodeHost(ctx, opts, absAppDir, stagingDir, res); err != nil {
 			return errors.Join(swiftUIErr, err)
 		}
+		device = useDevice(spec, opts.Host.Device, res)
 		run, err = hostpool.Run(ctx, hostpool.Options{Host: *spec, RendersDir: rendersDir, AstReportPath: astPath})
 	}
 	if err != nil {
 		return err
 	}
 	timer.done("explore and render")
-	manifest, err := addToManifest(run.RuntimeManifest, run.Failures)
+	manifest, err := addToManifest(run.RuntimeManifest, device, run.Failures)
 	if err != nil {
 		return err
 	}
@@ -126,14 +133,28 @@ func exportApp(opts BuildApplicationOptions, absAppDir, stagingDir, astPath stri
 	return os.WriteFile(filepath.Join(rendersDir, "render_manifest.json"), raw, 0o644)
 }
 
-// addToManifest lists missing renders as unverified so that the graph and the map do not look complete.
-func addToManifest(manifest json.RawMessage, failures []hostpool.RenderFailure) (json.RawMessage, error) {
-	if len(failures) == 0 {
-		return manifest, nil
+// useDevice makes the hosts of `spec` simulate the requested device, or the one the app is made for.
+func useDevice(spec *hostpool.HostSpec, requested Device, res *BuildApplicationResult) Device {
+	device := requested.resolve(spec.DeviceFamilies)
+	if spec.Environment == nil {
+		spec.Environment = map[string]string{}
 	}
+	spec.Environment["STEBE_DEVICE"] = string(device)
+	res.Device = device
+	res.AlsoRunsOnIpad = device == DeviceIphone && slices.Contains(spec.DeviceFamilies, 2)
+	return device
+}
+
+// addToManifest records the device, and lists missing renders as unverified so that the graph and the map do
+// not look complete.
+func addToManifest(manifest json.RawMessage, device Device, failures []hostpool.RenderFailure) (json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(manifest, &fields); err != nil {
 		return nil, fmt.Errorf("parse runtime manifest: %w", err)
+	}
+	fields["device"], _ = json.Marshal(device)
+	if len(failures) == 0 {
+		return json.Marshal(fields)
 	}
 	var sites []json.RawMessage
 	if err := json.Unmarshal(fields["unverifiedSites"], &sites); err != nil {

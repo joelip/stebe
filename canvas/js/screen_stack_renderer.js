@@ -536,7 +536,7 @@ export class ScreenStackRenderer {
       hotspotsEl.innerHTML = "";
 
       const resolved = visibleOutgoing.map((edge) => {
-        let frame = adaptTriggerFrameToDevice(edge.triggerFramePt, deviceProfile);
+        let frame = adaptTriggerFrameToDevice(edge.triggerFramePt, deviceProfile, graph.deviceProfiles?.[0]);
         if (boxesMsg && boxesMsg.elements?.length && edge.humanLabel && edge.verificationSource !== "verified_tab_bar") {
           const wanted = edge.humanLabel.trim().toLowerCase();
           const matchedBox = boxesMsg.elements.find(

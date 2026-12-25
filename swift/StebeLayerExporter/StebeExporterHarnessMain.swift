@@ -73,8 +73,8 @@ final class RenderStage {
         window.frame = CGRect(x: 0, y: 0, width: profile.logicalWidthPt, height: profile.logicalHeightPt)
         InvisibleCatalystHost.setPhoneBounds(width: profile.logicalWidthPt, height: profile.logicalHeightPt)
         window.simulatedSafeAreaInsets = profile.safeAreaInsetsPt.uiEdgeInsets
-        window.traitOverrides.userInterfaceIdiom = .phone
-        window.traitOverrides.horizontalSizeClass = .compact
+        window.traitOverrides.userInterfaceIdiom = profile.isIpad ? .pad : .phone
+        window.traitOverrides.horizontalSizeClass = profile.isIpad ? .regular : .compact
         window.traitOverrides.verticalSizeClass = .regular
         window.traitOverrides.displayScale = CGFloat(profile.pixelScale)
         window.traitOverrides.activeAppearance = .active

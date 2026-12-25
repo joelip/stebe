@@ -163,15 +163,18 @@ void stebe_set_phone_bounds(double width, double height) {
     g_phone_bounds = CGRectMake(0, 0, width, height);
 }
 
-/// Apps that read `UIScreen.main.bounds` or the idiom directly should see the simulated phone.
+/// Apps that read `UIScreen.main.bounds` or the idiom directly should see the simulated phone or iPad.
 void stebe_install_phone_environment(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        const char *device = getenv("STEBE_DEVICE");
+        BOOL isIpad = device != NULL && strcmp(device, "ipad") == 0;
+        if (isIpad) g_phone_bounds = CGRectMake(0, 0, 834, 1210);
         stebe_replace(UIScreen.class, @selector(bounds), ^id(IMP original) {
             return ^CGRect(id receiver) { return g_phone_bounds; };
         });
         stebe_replace(UIDevice.class, @selector(userInterfaceIdiom), ^id(IMP original) {
-            return ^UIUserInterfaceIdiom(id receiver) { return UIUserInterfaceIdiomPhone; };
+            return ^UIUserInterfaceIdiom(id receiver) { return isIpad ? UIUserInterfaceIdiomPad : UIUserInterfaceIdiomPhone; };
         });
     });
 }

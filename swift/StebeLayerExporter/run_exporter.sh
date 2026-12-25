@@ -210,6 +210,7 @@ plan_out.write_text(json.dumps({
     "baseSourceDirectory": base_dir,
     "productName": target_cfg["productName"],
     "bundleIdentifier": target_cfg["bundleIdentifier"],
+    "deviceFamilies": target_cfg.get("deviceFamilies", []),
     "appType": app_type,
     "lockedColorScheme": locked_scheme,
     "hostHash": host_hash,
@@ -426,6 +427,7 @@ if plan["assetCatalogs"]:
         "--platform", "iphoneos",
         "--minimum-deployment-target", ios_sdk_version,
         "--target-device", "iphone",
+        "--target-device", "ipad",
         "--compress-pngs",
         "--compile", str(resources_dir),
     ] + plan["assetCatalogs"]
@@ -502,13 +504,14 @@ PY
     fi
 fi
 
-python3 - "$OUT_DIR/host.json" "$HOST_BIN" "$KIT_DIR/run/Interposer.dylib" "$APP_DIR" <<'PY'
+python3 - "$OUT_DIR/host.json" "$HOST_BIN" "$KIT_DIR/run/Interposer.dylib" "$APP_DIR" "$PLAN_JSON" <<'PY'
 import json, pathlib, sys
 
-out, executable, interposer, app_dir = sys.argv[1:]
+out, executable, interposer, app_dir, plan = sys.argv[1:]
 pathlib.Path(out).write_text(json.dumps({
     "executable": executable,
     "insertLibraries": [interposer],
     "environment": {"STEBE_APP_DIR": app_dir},
+    "deviceFamilies": json.loads(pathlib.Path(plan).read_text())["deviceFamilies"],
 }))
 PY

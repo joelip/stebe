@@ -254,6 +254,7 @@ class StebeSpatialViewerApp {
       ) {
         this.activeDeviceProfileId = graph.deviceProfiles[0].profileId;
       }
+      this.renderDeviceSwitcher();
 
       // Honour root `@main App` `.preferredColorScheme` lock when declared on root WindowGroup
       this.applyLockedAppearanceConstraint();
@@ -338,6 +339,24 @@ class StebeSpatialViewerApp {
       this.scenarioManifest?.scenarios?.some((s) => s.scenarioId === id) ||
       this.graph?.availableScenarioIds?.includes(id)
     );
+  }
+
+  renderDeviceSwitcher() {
+    this.deviceSwitcherEl.replaceChildren(
+      ...(this.graph?.deviceProfiles || []).map((profile) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pill-option";
+        btn.dataset.device = profile.profileId;
+        btn.title = profile.displayName;
+        btn.textContent = profile.displayName
+          .replace(/^(iPhone|iPad) /, "")
+          .replace("-inch", "″")
+          .replace(", landscape", " ↔");
+        return btn;
+      })
+    );
+    this.syncSegmentedButtons(this.deviceSwitcherEl, "device", this.activeDeviceProfileId);
   }
 
   getActiveDeviceProfile() {
