@@ -25,6 +25,8 @@ import (
 
 // SpatialCanvasServerConfig configures the decoupled Stebe spatial viewer HTTP server.
 type SpatialCanvasServerConfig struct {
+	// Context stops running builds and the file watcher. The default never does.
+	Context            context.Context
 	AppDirectory       string
 	OutputDirectory    string
 	CanvasDirectory    string
@@ -59,6 +61,9 @@ func NewSpatialCanvasHTTPServer(cfg SpatialCanvasServerConfig) (*SpatialCanvasHT
 	absOutDir, err := builder.ResolveDefaultOutputDirectory(absAppDir, cfg.OutputDirectory)
 	if err != nil {
 		return nil, fmt.Errorf("resolve output directory: %w", err)
+	}
+	if cfg.Context == nil {
+		cfg.Context = context.Background()
 	}
 	cfg.AppDirectory = absAppDir
 	cfg.OutputDirectory = absOutDir
@@ -100,7 +105,7 @@ func NewSpatialCanvasHTTPServer(cfg SpatialCanvasServerConfig) (*SpatialCanvasHT
 	srv.registerRoutes()
 
 	if !cfg.DisableAutoWatch {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(cfg.Context)
 		srv.cancelWatchFunc = cancel
 		go srv.watchSwiftSourcesAndArtifactsLoop(ctx)
 	}
@@ -112,6 +117,19 @@ func NewSpatialCanvasHTTPServer(cfg SpatialCanvasServerConfig) (*SpatialCanvasHT
 func (s *SpatialCanvasHTTPServer) Close() {
 	if s.cancelWatchFunc != nil {
 		s.cancelWatchFunc()
+	}
+}
+
+// WaitForBuild returns when no build is running.
+func (s *SpatialCanvasHTTPServer) WaitForBuild() {
+	for {
+		s.mu.RLock()
+		building := s.isBuilding
+		s.mu.RUnlock()
+		if !building {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -381,6 +399,7 @@ func (s *SpatialCanvasHTTPServer) runBuildInternal() (*builder.BuildApplicationR
 	}()
 
 	res, err := builder.BuildApplicationArtifacts(builder.BuildApplicationOptions{
+		Context:            s.config.Context,
 		AppDirectory:       s.config.AppDirectory,
 		OutputDirectory:    s.config.OutputDirectory,
 		SkipRender:         s.config.SkipRender,
@@ -392,6 +411,9 @@ func (s *SpatialCanvasHTTPServer) runBuildInternal() (*builder.BuildApplicationR
 		s.lastBuildError = err.Error()
 		s.mu.Unlock()
 		return nil, err
+	}
+	for _, w := range res.Warnings {
+		log.Printf("stebe serve: warning: %s", w)
 	}
 
 	graphPbPath := filepath.Join(s.config.OutputDirectory, "application_screen_graph.pb")

@@ -4,6 +4,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 
 public struct StebeActiveScreenHint: Equatable, Sendable {
     public let swiftTypeName: String
@@ -28,6 +29,19 @@ public struct StebeScenarioSession: @unchecked Sendable {
     public let rootView: AnyView
     public let modelStateSummary: (@MainActor () -> String)?
     public let activeScreenHint: (@MainActor () -> StebeActiveScreenHint?)?
+    /// Set for UIKit applications: builds a fresh root view controller, and `rootView` is unused.
+    public let rootViewController: (@MainActor () -> UIViewController)?
+
+    public init(
+        rootViewController: @escaping @MainActor () -> UIViewController,
+        modelStateSummary: (@MainActor () -> String)? = nil,
+        activeScreenHint: (@MainActor () -> StebeActiveScreenHint?)? = nil
+    ) {
+        self.rootView = AnyView(EmptyView())
+        self.rootViewController = rootViewController
+        self.modelStateSummary = modelStateSummary
+        self.activeScreenHint = activeScreenHint
+    }
 
     public init<Content: View>(
         @ViewBuilder rootView: () -> Content,
@@ -35,6 +49,7 @@ public struct StebeScenarioSession: @unchecked Sendable {
         activeScreenHint: (@MainActor () -> StebeActiveScreenHint?)? = nil
     ) {
         self.rootView = AnyView(rootView())
+        self.rootViewController = nil
         self.modelStateSummary = modelStateSummary
         self.activeScreenHint = activeScreenHint
     }

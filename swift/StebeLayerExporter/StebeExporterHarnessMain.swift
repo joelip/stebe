@@ -1,32 +1,9 @@
-// Headless Mac Catalyst scene delegate driving BOTH:
-//   1. MountedGraphExplorer (single-source BFS over real mounted SwiftUI views)
-//   2. LiveLayerToHtmlFragmentExporter (lossless CoreText HTML + ground-truth PNG)
-//
-// Mounts and replays each unique `(scenarioId, screenSiteId, stateId)` ONCE, then switches
-// `(deviceProfile, appearance, dynamicTypePreset)` traits live in-place across all variants —
-// cutting cold mounts 8x, keeping memory flat, and testing real responsive SwiftUI re-layout.
+// Mounting, live variant switching and artifact export for the headless Mac Catalyst host.
 
 import Foundation
 import Observation
 import SwiftUI
 import UIKit
-
-public struct ExporterSessionPlan {
-    public let compiledManifestData: Data?
-    public let renderJobs: [ScreenRenderJob]
-
-    public init(compiledManifestData: Data?, renderJobs: [ScreenRenderJob]) {
-        self.compiledManifestData = compiledManifestData
-        self.renderJobs = renderJobs
-    }
-}
-
-public enum StebeExporterJobRegistry {
-    public nonisolated(unsafe) static var sessionPlanner: (@MainActor (UIWindow) -> ExporterSessionPlan)?
-    public nonisolated(unsafe) static var renderJobsProvider: (@MainActor () -> [ScreenRenderJob])?
-    public nonisolated(unsafe) static var compiledManifestProvider: (@MainActor () -> Data?)?
-    public nonisolated(unsafe) static var defaultOutputDirectoryPath: String = "/tmp/stebe-layer-export"
-}
 
 @MainActor
 @Observable
@@ -48,30 +25,14 @@ private struct LiveVariantEnvironmentHost<Content: View>: View {
 }
 
 @MainActor
-public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegate {
-    private var phoneWindow: PhoneWindow?
+final class RenderStage {
+    let window: PhoneWindow
     private let exporter = LiveLayerToHtmlFragmentExporter()
-    private var pendingJobs: [ScreenRenderJob] = []
-    private var compiledManifestData: Data?
-    private var exportedSummaries: [ExportedScreenArtifactSummary] = []
-    private var outputDirectoryUrl: URL!
-    private var runStartTime = Date()
-
-    private var activeMountedStateGroupKey: String = ""
+    private let outputDirectoryUrl: URL
     private let envBox = LiveVariantEnvironmentBox()
 
-    public func scene(
-        _ scene: UIScene,
-        willConnectTo session: UISceneSession,
-        options connectionOptions: UIScene.ConnectionOptions
-    ) {
-        InvisibleCatalystHost.configureSceneHeadlessState()
-        guard let windowScene = scene as? UIWindowScene else {
-            fputs("stebe-layer-exporter: expected UIWindowScene\n", stderr)
-            exit(1)
-        }
-
-        outputDirectoryUrl = resolveOutputDirectoryUrl()
+    init(windowScene: UIWindowScene) {
+        outputDirectoryUrl = Self.resolveOutputDirectoryUrl()
         do {
             try FileManager.default.createDirectory(at: outputDirectoryUrl, withIntermediateDirectories: true)
         } catch {
@@ -79,84 +40,56 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             exit(1)
         }
         exporter.assetOutputDirectoryUrl = outputDirectoryUrl.appendingPathComponent("assets", isDirectory: true)
-
         UIView.setAnimationsEnabled(false)
-
-        let window = PhoneWindow(windowScene: windowScene)
-        let defaultProfile = RenderDeviceProfile.iphone17Pro
-        IphoneSystemColourPalette.activeDisplayScale = CGFloat(defaultProfile.pixelScale)
-        window.frame = CGRect(x: 0, y: 0, width: defaultProfile.logicalWidthPt, height: defaultProfile.logicalHeightPt)
-        window.simulatedSafeAreaInsets = defaultProfile.safeAreaInsetsPt.uiEdgeInsets
-        window.traitOverrides.userInterfaceIdiom = .phone
-        window.traitOverrides.horizontalSizeClass = .compact
-        window.traitOverrides.verticalSizeClass = .regular
-        window.traitOverrides.displayScale = CGFloat(defaultProfile.pixelScale)
-        window.traitOverrides.activeAppearance = .active
-        window.traitOverrides.preferredContentSizeCategory = .large
-        window.overrideUserInterfaceStyle = .light
-        window.tintAdjustmentMode = .normal
-        self.phoneWindow = window
-        self.runStartTime = Date()
-
-        if let planner = StebeExporterJobRegistry.sessionPlanner {
-            let plan = planner(window)
-            self.compiledManifestData = plan.compiledManifestData
-            self.pendingJobs = plan.renderJobs
-        } else {
-            self.compiledManifestData = StebeExporterJobRegistry.compiledManifestProvider?()
-            self.pendingJobs = StebeExporterJobRegistry.renderJobsProvider?() ?? []
-        }
-
-        if pendingJobs.isEmpty {
-            fputs("stebe-layer-exporter: no render jobs produced\n", stderr)
-            exit(1)
-        }
-
-        runAllJobsSynchronously()
-        finishRunAndExit()
+        InvisibleCatalystHost.installPhoneEnvironment()
+        window = PhoneWindow(windowScene: windowScene)
+        apply(.exploration, propagating: false)
     }
 
-    private func resolveOutputDirectoryUrl() -> URL {
-        let env = ProcessInfo.processInfo.environment
-        if let explicit = env["STEBE_EXPORT_OUTPUT_DIR"], !explicit.isEmpty {
+    private static func resolveOutputDirectoryUrl() -> URL {
+        let args = CommandLine.arguments
+        if let explicit = ProcessInfo.processInfo.environment["STEBE_EXPORT_OUTPUT_DIR"], !explicit.isEmpty {
             return URL(fileURLWithPath: explicit, isDirectory: true)
         }
-        let args = CommandLine.arguments
         if let flagIdx = args.firstIndex(of: "--output-dir"), flagIdx + 1 < args.count {
             return URL(fileURLWithPath: args[flagIdx + 1], isDirectory: true)
         }
-        return URL(fileURLWithPath: StebeExporterJobRegistry.defaultOutputDirectoryPath, isDirectory: true)
+        return URL(fileURLWithPath: "/tmp/stebe-layer-export", isDirectory: true)
     }
 
-    private func applyWindowVariantTraits(_ job: ScreenRenderJob, on window: PhoneWindow) {
-        let profile = job.deviceProfile
+    func wrapForVariants(_ root: AnyView) -> AnyView {
+        AnyView(LiveVariantEnvironmentHost(box: envBox, content: root))
+    }
+
+    func settle(quiet: TimeInterval, cap: TimeInterval) {
+        MountedGraphExplorer.settleWindowLayout(window, quiet: quiet, cap: cap)
+    }
+
+    /// `propagating` pushes the traits into every mounted controller, for switching a live SwiftUI hierarchy.
+    func apply(_ variant: RenderVariant, propagating: Bool) {
+        let profile = variant.device
         IphoneSystemColourPalette.activeDisplayScale = CGFloat(profile.pixelScale)
 
         window.frame = CGRect(x: 0, y: 0, width: profile.logicalWidthPt, height: profile.logicalHeightPt)
+        InvisibleCatalystHost.setPhoneBounds(width: profile.logicalWidthPt, height: profile.logicalHeightPt)
         window.simulatedSafeAreaInsets = profile.safeAreaInsetsPt.uiEdgeInsets
         window.traitOverrides.userInterfaceIdiom = .phone
         window.traitOverrides.horizontalSizeClass = .compact
         window.traitOverrides.verticalSizeClass = .regular
         window.traitOverrides.displayScale = CGFloat(profile.pixelScale)
         window.traitOverrides.activeAppearance = .active
-        window.traitOverrides.preferredContentSizeCategory = job.dynamicTypePreset.uiContentSizeCategory
-        window.traitOverrides.userInterfaceStyle = job.appearance.uiInterfaceStyle
-        window.overrideUserInterfaceStyle = job.appearance.uiInterfaceStyle
+        window.traitOverrides.preferredContentSizeCategory = variant.dynamicType.uiContentSizeCategory
+        window.traitOverrides.userInterfaceStyle = variant.appearance.uiInterfaceStyle
+        window.overrideUserInterfaceStyle = variant.appearance.uiInterfaceStyle
         window.tintAdjustmentMode = .normal
-        InvisibleCatalystHost.applyAppKitAppearance(isDark: job.appearance == .dark)
+        InvisibleCatalystHost.applyAppKitAppearance(isDark: variant.appearance == .dark)
 
-        envBox.dynamicTypeSize = job.dynamicTypePreset.swiftUiDynamicTypeSize
-        envBox.colorScheme = job.appearance == .dark ? .dark : .light
+        envBox.dynamicTypeSize = variant.dynamicType.swiftUiDynamicTypeSize
+        envBox.colorScheme = variant.appearance == .dark ? .dark : .light
 
-        if let hc = window.rootViewController {
+        if propagating, let hc = window.rootViewController {
             hc.view.frame = window.bounds
-            hc.additionalSafeAreaInsets = UIEdgeInsets(
-                top: 0,
-                left: 0,
-                bottom: profile.safeAreaInsetsPt.bottom,
-                right: 0
-            )
-            propagateAppearanceTraitsRecursively(from: hc, style: job.appearance.uiInterfaceStyle, contentSize: job.dynamicTypePreset.uiContentSizeCategory)
+            propagateAppearanceTraitsRecursively(from: hc, style: variant.appearance.uiInterfaceStyle, contentSize: variant.dynamicType.uiContentSizeCategory)
         }
     }
 
@@ -179,82 +112,9 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         }
     }
 
-    private func settleHierarchyLayout(on window: PhoneWindow, duration: TimeInterval) {
-        window.setNeedsLayout()
-        window.layoutIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: duration))
-        window.layoutIfNeeded()
-        var cur = window.rootViewController
-        while let presented = cur?.presentedViewController {
-            presented.view.setNeedsLayout()
-            presented.view.layoutIfNeeded()
-            cur = presented
-        }
-        InvisibleCatalystHost.hideAllAppKitWindows()
-    }
-
-    private func runAllJobsSynchronously() {
-        guard let window = phoneWindow else {
-            fputs("stebe-layer-exporter: PhoneWindow unexpectedly nil\n", stderr)
-            exit(1)
-        }
-
-        for job in pendingJobs {
-            autoreleasepool {
-                let stateGroupKey = "\(job.scenarioId)|\(job.screenSiteId)|\(job.stateId)"
-                let needsFreshMount = (stateGroupKey != activeMountedStateGroupKey) || (window.rootViewController == nil)
-
-                if needsFreshMount {
-                    if window.rootViewController?.presentedViewController != nil {
-                        window.rootViewController?.dismiss(animated: false)
-                    }
-                    window.rootViewController = nil
-                    InvisibleCatalystHost.resetIsolatedAppStorageDefaults()
-                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
-
-                    // Mount & replay at baseline device geometry first so replay coordinates/scrolls match exploration 100%,
-                    // then switch traits in-place for each variant!
-                    applyWindowVariantTraits(job, on: window)
-                    let wrappedRoot = LiveVariantEnvironmentHost(box: envBox, content: job.viewBuilder())
-                    let hostingController = UIHostingController(rootView: wrappedRoot)
-                    hostingController.view.frame = window.bounds
-                    hostingController.view.backgroundColor = .clear
-                    hostingController.additionalSafeAreaInsets = UIEdgeInsets(
-                        top: 0,
-                        left: 0,
-                        bottom: job.deviceProfile.safeAreaInsetsPt.bottom,
-                        right: 0
-                    )
-                    window.rootViewController = hostingController
-                    window.makeKeyAndVisible()
-                    settleHierarchyLayout(on: window, duration: 0.025)
-
-                    if let hook = job.afterMountHook {
-                        hook(window)
-                    }
-                    activeMountedStateGroupKey = stateGroupKey
-                    settleHierarchyLayout(on: window, duration: max(0.02, job.settleDelaySeconds))
-                } else {
-                    applyWindowVariantTraits(job, on: window)
-                    settleHierarchyLayout(on: window, duration: 0.022)
-                }
-
-                let result = exporter.export(
-                    window: window,
-                    job: job,
-                    expectedSourceTexts: []
-                )
-                writeArtifacts(result: result, job: job)
-            }
-        }
-
-        if window.rootViewController?.presentedViewController != nil {
-            window.rootViewController?.dismiss(animated: false)
-        }
-        window.rootViewController = nil
-    }
-
-    private func writeArtifacts(result: ExportedScreenFragmentResult, job: ScreenRenderJob) {
+    /// Exports the mounted hierarchy and writes its artifacts.
+    func export(_ job: ScreenRenderJob) -> ExportedScreenArtifactSummary {
+        let result = exporter.export(window: window, job: job, expectedSourceTexts: [])
         let stem = job.artifactStem
         let htmlFilename = "\(stem).fragment.html"
         let jsonFilename = "\(stem).element_boxes.json"
@@ -276,8 +136,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             let jsonData = try encoder.encode(result.elementBoxes)
             try jsonData.write(to: jsonUrl, options: .atomic)
 
-            exportedSummaries.append(
-                ExportedScreenArtifactSummary(
+            return ExportedScreenArtifactSummary(
                     screen_site_id: job.screenSiteId,
                     state_id: job.stateId,
                     device_profile_id: job.deviceProfile.profileId,
@@ -295,7 +154,6 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     vector_path_count: result.vectorPathCount,
                     gpu_fallback_slice_count: result.gpuFallbackSliceCount,
                     export_duration_ms: result.exportDurationMs
-                )
             )
         } catch {
             fputs("stebe-layer-exporter: failed writing artifacts for \(stem): \(error)\n", stderr)
@@ -303,31 +161,27 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         }
     }
 
-    private func finishRunAndExit() {
-        if let manifestData = compiledManifestData {
-            let compiledManifestUrl = outputDirectoryUrl.appendingPathComponent("derived_runtime_manifest.json")
-            do {
-                try manifestData.write(to: compiledManifestUrl, options: .atomic)
-            } catch {
-                fputs("stebe-layer-exporter: failed writing derived_runtime_manifest.json: \(error)\n", stderr)
-                exit(1)
-            }
-        }
+    /// Writes `render_manifest.json` for runs that do not go through the broker.
+    func writeManifest(_ summaries: [ExportedScreenArtifactSummary]) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(summaries).write(to: outputDirectoryUrl.appendingPathComponent("render_manifest.json"), options: .atomic)
+    }
+}
 
-        let manifestUrl = outputDirectoryUrl.appendingPathComponent("render_manifest.json")
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(exportedSummaries)
-            try data.write(to: manifestUrl, options: .atomic)
-        } catch {
-            fputs("stebe-layer-exporter: failed writing render_manifest.json: \(error)\n", stderr)
+@MainActor
+public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    public func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        InvisibleCatalystHost.configureSceneHeadlessState()
+        guard let windowScene = scene as? UIWindowScene, let start = StebeExporterLauncher.onSceneConnected else {
+            fputs("stebe-layer-exporter: expected a UIWindowScene and a launch action\n", stderr)
             exit(1)
         }
-
-        let totalMs = Int(Date().timeIntervalSince(runStartTime) * 1000)
-        print("stebe-layer-exporter: exported \(exportedSummaries.count) screen(s) to \(outputDirectoryUrl.path) in \(totalMs)ms")
-        exit(0)
+        start(windowScene)
     }
 }
 
@@ -344,47 +198,48 @@ public final class StebeExporterApplicationDelegate: UIResponder, UIApplicationD
 }
 
 public enum StebeExporterLauncher {
-    public static func runHeadlessSession(
-        defaultOutputDirectoryPath: String? = nil,
-        sessionPlanner: @escaping @MainActor (UIWindow) -> ExporterSessionPlan
-    ) -> Never {
-        if let defaultOutputDirectoryPath {
-            StebeExporterJobRegistry.defaultOutputDirectoryPath = defaultOutputDirectoryPath
-        }
-        StebeExporterJobRegistry.sessionPlanner = sessionPlanner
+    fileprivate nonisolated(unsafe) static var onSceneConnected: (@MainActor (UIWindowScene) -> Void)?
 
-        InvisibleCatalystHost.configureHeadlessRuntime()
-        IphoneSystemColourPalette.install(displayScale: 3.0)
-
-        UIApplicationMain(
-            CommandLine.argc,
-            CommandLine.unsafeArgv,
-            nil,
-            NSStringFromClass(StebeExporterApplicationDelegate.self)
-        )
-        exit(0)
+    /// Runs as a broker coordinator or worker, depending on `STEBE_ROLE`.
+    public static func launchHost(app: @escaping @MainActor () -> any StebeApplicationScenarios, lockedAppearance: String) -> Never {
+        launch { HostSession.run(app(), lockedAppearance: lockedAppearance, in: $0) }
     }
 
-    public static func runHeadlessExport(
-        defaultOutputDirectoryPath: String? = nil,
-        compiledManifestProvider: (@MainActor () -> Data?)? = nil,
-        jobsProvider: @escaping @MainActor () -> [ScreenRenderJob]
-    ) -> Never {
-        if let defaultOutputDirectoryPath {
-            StebeExporterJobRegistry.defaultOutputDirectoryPath = defaultOutputDirectoryPath
+    /// Renders a fixed job list in this process (used by the exporter self-test).
+    public static func runHeadlessExport(jobsProvider: @escaping @MainActor () -> [ScreenRenderJob]) -> Never {
+        launch { scene in
+            let stage = RenderStage(windowScene: scene)
+            var summaries: [ExportedScreenArtifactSummary] = []
+            for job in jobsProvider() {
+                stage.apply(
+                    RenderVariant(device: job.deviceProfile, appearance: job.appearance, dynamicType: job.dynamicTypePreset, capturesReferencePng: job.captureReferencePng),
+                    propagating: false
+                )
+                let host = UIHostingController(rootView: stage.wrapForVariants(job.viewBuilder()))
+                host.view.frame = stage.window.bounds
+                host.view.backgroundColor = .clear
+                stage.window.rootViewController = host
+                stage.window.makeKeyAndVisible()
+                job.afterMountHook?(stage.window)
+                stage.settle(quiet: 0.06, cap: max(0.3, job.settleDelaySeconds))
+                summaries.append(stage.export(job))
+            }
+            do {
+                try stage.writeManifest(summaries)
+            } catch {
+                fputs("stebe-layer-exporter: failed writing render_manifest.json: \(error)\n", stderr)
+                exit(1)
+            }
+            print("stebe-layer-exporter: exported \(summaries.count) screen(s)")
+            exit(0)
         }
-        StebeExporterJobRegistry.compiledManifestProvider = compiledManifestProvider
-        StebeExporterJobRegistry.renderJobsProvider = jobsProvider
+    }
 
+    private static func launch(_ action: @escaping @MainActor (UIWindowScene) -> Void) -> Never {
+        onSceneConnected = action
         InvisibleCatalystHost.configureHeadlessRuntime()
         IphoneSystemColourPalette.install(displayScale: 3.0)
-
-        UIApplicationMain(
-            CommandLine.argc,
-            CommandLine.unsafeArgv,
-            nil,
-            NSStringFromClass(StebeExporterApplicationDelegate.self)
-        )
+        UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(StebeExporterApplicationDelegate.self))
         exit(0)
     }
 }

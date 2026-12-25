@@ -3,7 +3,29 @@ import Darwin
 import Foundation
 import MachO
 import ObjectiveC
+import os
 import UIKit
+
+@_silgen_name("stebe_capture_menus")
+private func stebeCaptureMenus()
+
+@_silgen_name("stebe_install_non_animated_transitions")
+private func stebeInstallNonAnimatedTransitions()
+
+@_silgen_name("stebe_install_display_link_tracking")
+private func stebeInstallDisplayLinkTracking()
+
+@_silgen_name("stebe_install_network_isolation")
+private func stebeInstallNetworkIsolation()
+
+@_silgen_name("stebe_isolate_webkit_if_loaded")
+private func stebeIsolateWebKitIfLoaded()
+
+@_silgen_name("stebe_install_phone_environment")
+private func stebeInstallPhoneEnvironment()
+
+@_silgen_name("stebe_set_phone_bounds")
+private func stebeSetPhoneBounds(_ width: Double, _ height: Double)
 
 /// Blocks all outbound HTTP/HTTPS network traffic from the app under export so telemetry, CloudKit,
 /// or session recorders (such as analytics or session recorders) never upload test artefacts to real servers.
@@ -35,21 +57,21 @@ public enum InvisibleCatalystHost {
     private nonisolated(unsafe) static var sandboxSeedFiles: [String: Data] = [:]
 
     nonisolated public static let isolatedSandboxRootUrl: URL = {
-        let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        // The broker gives each host its own TMPDIR and deletes it afterwards, even when the host was killed.
+        // `NSTemporaryDirectory()` ignores that variable.
+        let parent = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
+        let dir = URL(fileURLWithPath: parent, isDirectory: true)
             .appendingPathComponent("stebe-host-sandbox-\(getpid())", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        atexit {
-            let cleanDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-                .appendingPathComponent("stebe-host-sandbox-\(getpid())", isDirectory: true)
-            try? FileManager.default.removeItem(at: cleanDir)
-        }
+        atexit { try? FileManager.default.removeItem(at: InvisibleCatalystHost.isolatedSandboxRootUrl) }
         return dir
     }()
 
     /// Call before UIApplicationMain to intercept AppKit window ordering, network, sandbox directories, and Reduce Motion + AX.
     public static func configureHeadlessRuntime() {
         installOfflineNetworkAndDirectorySandbox()
-        enableAccessibilityAutomation()
+        installNonAnimatedTransitions()
+        stebeInstallDisplayLinkTracking()
         installWindowHiding()
         enableIosAppOnMacProcessReporting()
     }
@@ -58,25 +80,22 @@ public enum InvisibleCatalystHost {
     @MainActor
     public static func configureSceneHeadlessState() {
         hideAllAppKitWindows()
-        enableAccessibilityAutomation()
         suppressAppKitMenus()
+        stebeCaptureMenus()
         UIView.setAnimationsEnabled(false)
     }
 
-    /// Enables UIAccessibility tree population, `accessibilityActivate()`, and Reduce Motion in headless
-    /// Mac Catalyst so all SwiftUI view/mode/sheet transitions complete in 0ms without crossfade ghosts.
-    public static func enableAccessibilityAutomation() {
-        guard let handle = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW) else {
-            return
-        }
-        typealias SetBoolFlagFn = @convention(c) (Bool) -> Void
-        if let symbol = dlsym(handle, "_AXSSetAutomationEnabled") {
-            unsafeBitCast(symbol, to: SetBoolFlagFn.self)(true)
-        }
-        if let reduceSymbol = dlsym(handle, "_AXSSetReduceMotionEnabled") {
-            unsafeBitCast(reduceSymbol, to: SetBoolFlagFn.self)(true)
-        }
-    }
+    // Accessibility automation and Reduce Motion are interposed inside this process by
+    // `IosCoreTextDynamicTypeInterposer.c`. The `_AXSSet...` functions must not be used here: they change
+    // the settings of the whole Mac, and they stay changed after the host exits.
+
+    /// Finishes UIKit transitions synchronously. See `HeadlessUIKitOverrides.m`.
+    nonisolated public static func installNonAnimatedTransitions() { stebeInstallNonAnimatedTransitions() }
+
+    /// Reports the simulated phone through `UIScreen.main.bounds` and `UIDevice.current.userInterfaceIdiom`.
+    nonisolated public static func installPhoneEnvironment() { stebeInstallPhoneEnvironment() }
+
+    nonisolated static func setPhoneBounds(width: Double, height: Double) { stebeSetPhoneBounds(width, height) }
 
     /// Configures optional seed files inside the isolated Application Support directory before each replay
     /// (for example, seeding deterministic local store files without touching `~/Library/Application Support`).
@@ -101,24 +120,86 @@ public enum InvisibleCatalystHost {
         sharedApp.setValue(appearance, forKey: "appearance")
     }
 
-    /// Clears isolated `@AppStorage` / `UserDefaults.standard` state and resets the isolated Application Support
-    /// sandbox before each scenario replay or render job so every replay starts 100% deterministically.
+    /// The app's home. The broker gives every host its own, so all file APIs already agree on it.
+    nonisolated private static let homeUrl: URL = {
+        guard let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] else { return isolatedSandboxRootUrl }
+        return URL(fileURLWithPath: home, isDirectory: true)
+    }()
+
+    nonisolated private static let documentsUrl = homeUrl.appendingPathComponent("Documents", isDirectory: true)
+    nonisolated private static let applicationSupportUrl = homeUrl.appendingPathComponent("Library/Application Support", isDirectory: true)
+    nonisolated private static let groupContainersUrl = homeUrl.appendingPathComponent("Library/Group Containers", isDirectory: true)
+
+    /// False while the app holds one of its own files open, typically an SQLite store owned by a singleton.
+    /// Deleting such a file breaks the app, and keeping it carries data into the next replay.
+    nonisolated public static var canResetStorage: Bool { !holdsAppFilesOpen() }
+
+    nonisolated private static func holdsAppFilesOpen() -> Bool {
+        func resolved(_ path: String) -> String { path.withCString { realpath($0, nil) }.map { p in defer { free(p) }; return String(cString: p) } ?? path }
+        let temporary = resolved(ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory())
+        let roots = [documentsUrl, applicationSupportUrl, groupContainersUrl].map { resolved($0.path) + "/" }
+        let databaseSuffixes = [".sqlite", ".sqlite3", ".db", ".store", ".realm"]
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        for descriptor in 5..<Int32(min(getdtablesize(), 1024)) where fcntl(descriptor, F_GETPATH, &path) == 0 {
+            let name = String(cString: path)
+            if roots.contains(where: name.hasPrefix) { return true }
+            if name.hasPrefix(temporary), databaseSuffixes.contains(where: name.hasSuffix) { return true }
+        }
+        return false
+    }
+
+    /// Clears `UserDefaults` and the app's files before each replay, so that every replay starts as a first launch.
     nonisolated public static func resetIsolatedAppStorageDefaults() {
         if let bundleId = Bundle.main.bundleIdentifier,
-           bundleId == "local.stebe.layer-exporter-host" || bundleId == "com.stebe.layerexporter"
+           bundleId.hasPrefix("local.stebe.") || bundleId == "com.stebe.layerexporter"
         {
             UserDefaults.standard.removePersistentDomain(forName: bundleId)
         }
-        let appSup = isolatedSandboxRootUrl.appendingPathComponent("ApplicationSupport", isDirectory: true)
-        let docs = isolatedSandboxRootUrl.appendingPathComponent("Documents", isDirectory: true)
-        try? FileManager.default.removeItem(at: appSup)
-        try? FileManager.default.removeItem(at: docs)
-        try? FileManager.default.createDirectory(at: appSup, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        // Outside the sandbox these are the user's real preferences. System frameworks open suites too, such as
+        // com.apple.Accessibility, and clearing one would erase the user's settings.
+        let isConfined = getenv("STEBE_HOST_CONFINED") != nil
+        for suite in usedDefaultsSuites.withLock({ $0 }) where isConfined && !suite.hasPrefix("com.apple.") {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+        let files = FileManager.default
+        if canResetStorage {
+            for directory in [documentsUrl, applicationSupportUrl, groupContainersUrl] {
+                for item in (try? files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+                    try? files.removeItem(at: item)
+                }
+            }
+        }
+        try? files.createDirectory(at: documentsUrl, withIntermediateDirectories: true)
+        try? files.createDirectory(at: applicationSupportUrl, withIntermediateDirectories: true)
         for (relPath, data) in sandboxSeedFiles {
-            let dst = appSup.appendingPathComponent(relPath)
-            try? FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let dst = applicationSupportUrl.appendingPathComponent(relPath)
+            try? files.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: dst, options: .atomic)
+        }
+    }
+
+    nonisolated private static let usedDefaultsSuites = OSAllocatedUnfairLock(initialState: Set<String>())
+
+    /// App groups ignore the redirected home and would reach the user's real containers.
+    nonisolated private static func installStorageRedirects() {
+        let containerSel = #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))
+        if let method = class_getInstanceMethod(FileManager.self, containerSel) {
+            let block: @convention(block) (AnyObject, String) -> URL? = { _, group in
+                let url = groupContainersUrl.appendingPathComponent(group, isDirectory: true)
+                try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                return url
+            }
+            method_setImplementation(method, imp_implementationWithBlock(block))
+        }
+        let suiteSel = NSSelectorFromString("initWithSuiteName:")
+        if let method = class_getInstanceMethod(UserDefaults.self, suiteSel) {
+            typealias Original = @convention(c) (Unmanaged<AnyObject>, Selector, NSString?) -> Unmanaged<AnyObject>?
+            let original = unsafeBitCast(method_getImplementation(method), to: Original.self)
+            let block: @convention(block) (Unmanaged<AnyObject>, NSString?) -> Unmanaged<AnyObject>? = { receiver, suite in
+                if let name = suite as String? { usedDefaultsSuites.withLock { _ = $0.insert(name) } }
+                return original(receiver, suiteSel, suite)
+            }
+            method_setImplementation(method, imp_implementationWithBlock(block))
         }
     }
 
@@ -155,11 +236,11 @@ public enum InvisibleCatalystHost {
             let block: @convention(block) (AnyObject, FileManager.SearchPathDirectory, FileManager.SearchPathDomainMask) -> [URL] = { obj, dir, mask in
                 if mask.contains(.userDomainMask) {
                     if dir == .applicationSupportDirectory {
-                        let sub = InvisibleCatalystHost.isolatedSandboxRootUrl.appendingPathComponent("ApplicationSupport", isDirectory: true)
+                        let sub = InvisibleCatalystHost.applicationSupportUrl
                         try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
                         return [sub]
                     } else if dir == .documentDirectory {
-                        let sub = InvisibleCatalystHost.isolatedSandboxRootUrl.appendingPathComponent("Documents", isDirectory: true)
+                        let sub = InvisibleCatalystHost.documentsUrl
                         try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
                         return [sub]
                     }
@@ -169,6 +250,8 @@ public enum InvisibleCatalystHost {
             method_setImplementation(m, imp_implementationWithBlock(block))
         }
 
+        installStorageRedirects()
+        stebeInstallNetworkIsolation()
         resetIsolatedAppStorageDefaults()
     }
 
@@ -176,6 +259,7 @@ public enum InvisibleCatalystHost {
         _dyld_register_func_for_add_image { _, _ in
             InvisibleCatalystHost.swizzleAppKitWindowOrderingIfLoaded()
             InvisibleCatalystHost.swizzleAudioPlaybackSilencingIfLoaded()
+            stebeIsolateWebKitIfLoaded()
         }
         swizzleAudioPlaybackSilencingIfLoaded()
         DispatchQueue.main.async {

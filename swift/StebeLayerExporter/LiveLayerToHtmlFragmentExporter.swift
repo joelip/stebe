@@ -271,6 +271,10 @@ public struct RenderDeviceProfile: Codable, Sendable, Equatable {
         topCutoutKind: "none"
     )
 
+    /// The devices to render. The first one is also used to explore the app.
+    public static let rendered: [RenderDeviceProfile] = [.iphone17Pro, .iphone12Mini]
+    public static var primary: RenderDeviceProfile { rendered[0] }
+
     public static let componentSpecimen = RenderDeviceProfile(
         profileId: "component-specimen",
         displayName: "Component Specimen",
@@ -726,7 +730,7 @@ enum ProtoNumberFormatter {
 
 // MARK: - PhoneWindow (Simulated iPhone Safe Areas & Traits)
 
-public final class PhoneWindow: UIWindow {
+public final class PhoneWindow: UIWindow, StebeSafeAreaSimulating {
     public var simulatedSafeAreaInsets: UIEdgeInsets = .zero
     public override var safeAreaInsets: UIEdgeInsets { simulatedSafeAreaInsets }
 }
@@ -2587,6 +2591,8 @@ public struct ExportedScreenFragmentResult {
 
 @MainActor
 public final class LiveLayerToHtmlFragmentExporter {
+    private static let sharedCiContext = CIContext(options: [.useSoftwareRenderer: false])
+
     /// When set, deduplicates raster photos and slices by SHA-256 into `assets/<sha16>.<ext>` instead of repeating large base64 data URLs.
     public var assetOutputDirectoryUrl: URL?
 
@@ -2640,7 +2646,8 @@ public final class LiveLayerToHtmlFragmentExporter {
         }
 
         // Shared CoreImage context for isolated IOSurface -> CGImage photo extraction (never bakes overlays).
-        let sharedCiContext = CIContext(options: [.useSoftwareRenderer: false])
+        // Creating one costs tens of milliseconds, so the process keeps it.
+        let sharedCiContext = Self.sharedCiContext
 
         // Lazy full-window snapshot used only if an un-vectorizable GPU leaf (CABackdropLayer/Metal/MapKit) is hit.
         var cachedWindowSnapshot: CGImage?

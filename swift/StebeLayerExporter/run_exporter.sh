@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Zero-wrapper headless Mac Catalyst compiler, compile-time SwiftSyntax instrumenter, and renderer:
+# Builds the headless Mac Catalyst host for a SwiftUI application. `internal/hostpool` runs it.
 #   1. Resolves `.xcodeproj` or `<appDir>/stebe_target.json` via `resolve_xcode_target.py`.
 #   2. Runs `SwiftSyntaxAnalyzer --instrument-src` on a staged copy of SwiftUI modules and host sources
 #      (leaving the application's source tree untouched on disk).
-#   3. Compiles modules + StebeFramework + SimlessTouchInjector.m + StebeLayerExporter against
-#      the active iPhoneOS SDK, retags Mach-O platform 2 -> 6 (Mac Catalyst, ~35 MB RAM, zero Simulator),
-#      and symlinks read-only bundle resource directories without extra disk copies.
-#   4. Runs MountedGraphExplorer + LiveLayerToHtmlFragmentExporter (honouring root `.preferredColorScheme` locks).
+#   3. Compiles the app against the active iPhoneOS SDK, links the prebuilt StebeKit, retags the Mach-O
+#      platform 2 -> 6 (Mac Catalyst, zero Simulator), and symlinks read-only bundle resources.
+#   4. Writes `<outDir>/host.json` describing how to launch the result.
 
 set -euo pipefail
 
@@ -21,11 +20,11 @@ mkdir -p "$OUT_DIR/renders"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FRAMEWORK_DIR="$REPO_ROOT/swift/StebeFramework"
 ANALYZER_SCRIPT="$REPO_ROOT/swift/SwiftSyntaxAnalyzer/run_analyzer.sh"
 RESOLVER_SCRIPT="$SCRIPT_DIR/resolve_xcode_target.py"
+KIT_DIR="$("$SCRIPT_DIR/build_kit.sh")"
 
-CACHE_ROOT="${TMPDIR:-/tmp}/stebe-exporter-cache-v4"
+CACHE_ROOT="${TMPDIR:-/tmp}/stebe-exporter-cache-v5"
 mkdir -p "$CACHE_ROOT/modules" "$CACHE_ROOT/git-extracts"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -37,11 +36,11 @@ trap 'python3 -c "import pathlib,sys; pathlib.Path(sys.argv[1]).unlink(missing_o
 
 AST_PATH="${STEBE_AST_REPORT_PATH:-$OUT_DIR/ast_analysis.json}"
 
-python3 - "$RESOLVER_SCRIPT" "$FRAMEWORK_DIR" "$SCRIPT_DIR" "$REPO_ROOT/swift/SwiftSyntaxAnalyzer/main.swift" "$INPUT_TARGET" "$AST_PATH" "$CACHE_ROOT" "$PLAN_JSON" <<'PY'
+python3 - "$RESOLVER_SCRIPT" "$KIT_DIR" "$SCRIPT_DIR" "$REPO_ROOT/swift/SwiftSyntaxAnalyzer/main.swift" "$INPUT_TARGET" "$AST_PATH" "$CACHE_ROOT" "$PLAN_JSON" <<'PY'
 import hashlib, importlib.util, json, os, pathlib, re, subprocess, sys
 
 resolver_path = pathlib.Path(sys.argv[1])
-fw_dir = pathlib.Path(sys.argv[2])
+kit_dir = pathlib.Path(sys.argv[2])
 exp_dir = pathlib.Path(sys.argv[3])
 analyzer_main = pathlib.Path(sys.argv[4])
 input_target = sys.argv[5]
@@ -184,30 +183,26 @@ for mod in target_cfg.get("modules", []):
         "hash": mod_hash,
     })
 
-fw_files = collect_swift_files([str(fw_dir)])
 raw_app_files = sorted(set(collect_swift_files(host_source_dirs) + extra_root_swift_files))
 
-exp_files = [
-    str(exp_dir / "InvisibleCatalystHost.swift"),
-    str(exp_dir / "IphoneSystemColourPalette.swift"),
-    str(exp_dir / "LiveLayerToHtmlFragmentExporter.swift"),
-    str(exp_dir / "StebeExporterHarnessMain.swift"),
-]
-c_and_plist = [
-    str(exp_dir / "IosCoreTextDynamicTypeInterposer.c"),
-    str(exp_dir / "SimlessTouchInjector.m"),
-    str(exp_dir / "Info.plist"),
-]
+c_and_plist = [str(exp_dir / "Info.plist"), str(exp_dir / "run_exporter.sh")]
 if target_cfg.get("configPath"):
     c_and_plist.append(target_cfg["configPath"])
 if target_cfg.get("xcodeProjectFilePath"):
     c_and_plist.append(target_cfg["xcodeProjectFilePath"])
 
-res_sig = "|".join(f"{r['bundleRelativePath']}=>{r['sourcePath']}" for r in target_cfg.get("bundleResources", []))
+def resource_signature(entry):
+    # Files are copied into the host, so an edit needs a new host. Directories are linked.
+    path = pathlib.Path(entry["sourcePath"])
+    stat = path.stat() if path.is_file() else None
+    return f"{entry['bundleRelativePath']}=>{path}" + (f"@{stat.st_mtime_ns}:{stat.st_size}" if stat else "")
+
+
+res_sig = "|".join(resource_signature(r) for r in target_cfg.get("bundleResources", []))
 all_mod_sig = "|".join(f"{m['name']}:{m['hash']}" for m in modules_plan)
 host_hash = hash_files(
-    f"host-v4:{analyzer_sig}:{app_type}:{locked_scheme}:{target_cfg['bundleIdentifier']}:{target_cfg['productName']}:{host_swift_version}:{host_package_name}:{' '.join(host_swift_flags)}:{all_mod_sig}:{res_sig}:",
-    fw_files + raw_app_files + exp_files + c_and_plist,
+    f"host-v5:{kit_dir.name}:{analyzer_sig}:{app_type}:{locked_scheme}:{target_cfg['bundleIdentifier']}:{target_cfg['productName']}:{host_swift_version}:{host_package_name}:{' '.join(host_swift_flags)}:{all_mod_sig}:{res_sig}:",
+    raw_app_files + c_and_plist,
 )
 
 plan_out.write_text(json.dumps({
@@ -225,9 +220,7 @@ plan_out.write_text(json.dumps({
     "hostSourceDirectories": host_source_dirs,
     "extraRootSwiftFiles": extra_root_swift_files,
     "modules": modules_plan,
-    "frameworkFiles": fw_files,
     "rawAppFiles": raw_app_files,
-    "exporterFiles": exp_files,
     "assetCatalogs": target_cfg.get("assetCatalogs", []),
     "bundleResources": target_cfg.get("bundleResources", []),
 }, indent=2))
@@ -238,9 +231,8 @@ SOURCE_HASH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["
 CACHE_DIR="$CACHE_ROOT/hosts/$SOURCE_HASH"
 APP_BUNDLE="$CACHE_DIR/StebeAppExportHost.app"
 HOST_BIN="$APP_BUNDLE/Contents/MacOS/StebeLayerExporterHost"
-DYLIB_PATH="$CACHE_DIR/DynamicTypeAndCoreText.dylib"
 
-if [[ ! -x "$HOST_BIN" || ! -f "$DYLIB_PATH" ]]; then
+if [[ ! -x "$HOST_BIN" ]]; then
     BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stebe-exporter-build.XXXXXX")"
     trap 'python3 -c "import pathlib,shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True); pathlib.Path(sys.argv[2]).unlink(missing_ok=True)" "$BUILD_TMP" "$PLAN_JSON"' EXIT
 
@@ -394,134 +386,25 @@ struct _StebeAutodiscoveredAppScenarios: StebeApplicationScenarios {{
 else:
     auto_conformer = ""
 
-if locked_scheme == "light":
-    appearances_expr = "[.light]"
-elif locked_scheme == "dark":
-    appearances_expr = "[.dark]"
-else:
-    appearances_expr = "[.light, .dark]"
-
 code = f"""import Foundation
 import SwiftUI
 import UIKit
 {auto_conformer}
 @main
 struct StebeAppExportEntrypoint {{
-    @MainActor
-    private static func buildPlan(in window: UIWindow) -> ExporterSessionPlan {{
-        let app = {app_type}()
-        let explorer = MountedGraphExplorer(app: app)
-        let exploration = explorer.explore(in: window)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let manifestData = try? encoder.encode(exploration.manifest)
-
-        var jobs: [ScreenRenderJob] = []
-        var seenJobKey = Set<String>()
-
-        let devices: [RenderDeviceProfile] = [.iphone17Pro, .iphone12Mini]
-        let appearances: [RenderAppearanceMode] = {appearances_expr}
-        let dynamicTypes: [RenderDynamicTypePreset] = [.default, .accessibilityLarge]
-
-        let primarySpec = exploration.renderSpecs.first
-
-        for spec in exploration.renderSpecs {{
-            let scenario = spec.scenario
-            let steps = spec.replaySteps
-            let isEntryScreen = (spec.screenSiteId == primarySpec?.screenSiteId
-                && spec.stateId == primarySpec?.stateId
-                && scenario.scenarioIdentifier == primarySpec?.scenario.scenarioIdentifier)
-            for device in devices {{
-                for appearance in appearances {{
-                    for dynType in dynamicTypes {{
-                        let key = [
-                            spec.screenSiteId,
-                            spec.stateId,
-                            scenario.scenarioIdentifier,
-                            device.profileId,
-                            appearance.rawValue,
-                            dynType.rawValue,
-                        ].joined(separator: "|")
-                        if !seenJobKey.insert(key).inserted {{ continue }}
-
-                        let seedFiles = scenario.applicationSupportSeedFiles
-                        let hook: (@MainActor (UIWindow) -> Void)? = {{ @MainActor win in
-                            if !steps.isEmpty {{
-                                MountedGraphExplorer.replaySteps(steps, in: win)
-                            }} else {{
-                                MountedGraphExplorer.settleInitialAsyncMount(in: win)
-                            }}
-                        }}
-                        let needsRefPng = (device.profileId == "iphone-17-pro" && appearance == appearances.first && dynType == .default)
-                            || isEntryScreen
-                        jobs.append(
-                            ScreenRenderJob(
-                                screenSiteId: spec.screenSiteId,
-                                stateId: spec.stateId,
-                                scenarioId: scenario.scenarioIdentifier,
-                                deviceProfile: device,
-                                appearance: appearance,
-                                dynamicTypePreset: dynType,
-                                settleDelaySeconds: 0.03,
-                                captureReferencePng: needsRefPng,
-                                viewBuilder: {{
-                                    InvisibleCatalystHost.setApplicationSupportSeedFiles(seedFiles)
-                                    return scenario.makeSession().rootView
-                                }},
-                                afterMountHook: hook
-                            )
-                        )
-                    }}
-                }}
-            }}
-        }}
-
-        return ExporterSessionPlan(
-            compiledManifestData: manifestData,
-            renderJobs: jobs
-        )
-    }}
-
     static func main() {{
-        StebeExporterLauncher.runHeadlessSession {{ window in
-            Self.buildPlan(in: window)
-        }}
+        StebeExporterLauncher.launchHost(app: {{ {app_type}() }}, lockedAppearance: {json.dumps(locked_scheme)})
     }}
 }}
 """
 out_file.write_text(code)
 PY
 
-    # 4. Compile CoreText interposer dylib & SimlessTouchInjector.o
-    xcrun --sdk iphoneos clang \
-        -isysroot "$SDK_PATH" \
-        -target "$TARGET_TRIPLE" \
-        -dynamiclib \
-        "$SCRIPT_DIR/IosCoreTextDynamicTypeInterposer.c" \
-        -framework CoreText \
-        -framework CoreGraphics \
-        -framework CoreFoundation \
-        -Wl,-undefined,dynamic_lookup \
-        -o "$BUILD_TMP/IosDynamicTypeRaw.dylib"
-
-    "$SCRIPT_DIR/retag_ios_macho_to_catalyst.sh" \
-        "$BUILD_TMP/IosDynamicTypeRaw.dylib" \
-        "$BUILD_TMP/DynamicTypeAndCoreText.dylib"
-    codesign -s - --force "$BUILD_TMP/DynamicTypeAndCoreText.dylib" >/dev/null 2>&1
-
-    xcrun --sdk iphoneos clang \
-        -isysroot "$SDK_PATH" \
-        -target "$TARGET_TRIPLE" \
-        -fobjc-arc -O2 -c \
-        "$SCRIPT_DIR/SimlessTouchInjector.m" \
-        -o "$BUILD_TMP/SimlessTouchInjector.o"
-
-    # 5. Build StebeAppExportHost.app, compile Assets.car, codesign, and symlink read-only bundleResources (zero SSD copy)
+    # 4. Build StebeAppExportHost.app, compile Assets.car, codesign, and symlink read-only bundleResources (zero SSD copy)
     mkdir -p "$BUILD_TMP/StebeAppExportHost.app/Contents/MacOS" "$BUILD_TMP/StebeAppExportHost.app/Contents/Resources"
     cp "$SCRIPT_DIR/Info.plist" "$BUILD_TMP/StebeAppExportHost.app/Contents/Info.plist"
 
-    python3 - "$PLAN_JSON" "$BUILD_TMP" "$SDK_PATH" "$TARGET_TRIPLE" "$IOS_SDK_VERSION" "$SCRIPT_DIR/retag_ios_macho_to_catalyst.sh" <<'PY'
+    python3 - "$PLAN_JSON" "$BUILD_TMP" "$SDK_PATH" "$TARGET_TRIPLE" "$IOS_SDK_VERSION" "$KIT_DIR" "$SCRIPT_DIR/retag_ios_macho_to_catalyst.sh" <<'PY'
 import json, os, pathlib, shutil, subprocess, sys
 
 plan = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -529,7 +412,8 @@ build_tmp = pathlib.Path(sys.argv[2])
 sdk_path = sys.argv[3]
 target = sys.argv[4]
 ios_sdk_version = sys.argv[5]
-retag_script = sys.argv[6]
+kit_dir = pathlib.Path(sys.argv[6])
+retag_script = sys.argv[7]
 
 app_bundle = build_tmp / "StebeAppExportHost.app"
 resources_dir = app_bundle / "Contents" / "Resources"
@@ -562,7 +446,11 @@ swift_cmd = [
     "-Onone",
     "-I", str(build_tmp / "mod_inc"),
     "-Xlinker", "-stack_size", "-Xlinker", "0x800000",
-    "-framework", "IOKit",
+    "-I", str(kit_dir),
+    # App sources use Stebe types such as `StebeScenario` without importing anything.
+    "-Xfrontend", "-import-module", "-Xfrontend", "StebeKit",
+    str(kit_dir / "libStebeKit.dylib"),
+    "-Xlinker", "-rpath", "-Xlinker", str(kit_dir / "run"),
     "-module-name", "StebeAppExportHost",
 ]
 if plan["hostPackageName"]:
@@ -570,11 +458,11 @@ if plan["hostPackageName"]:
 if plan.get("hostSwiftFlags"):
     swift_cmd.extend(plan["hostSwiftFlags"])
 
-swift_cmd.extend(plan["frameworkFiles"])
+# By default swiftc runs one frontend per file, one at a time. A single frontend is fastest for small
+# apps because the SDK modules load once. Large apps gain more from type checking in parallel.
+swift_cmd.extend(["-whole-module-optimization"] if len(staged_host_files) <= 40 else ["-j", str(os.cpu_count() or 8)])
 swift_cmd.extend(staged_host_files)
-swift_cmd.extend(plan["exporterFiles"])
 swift_cmd.append(str(build_tmp / "StebeAppExportEntrypoint.swift"))
-swift_cmd.append(str(build_tmp / "SimlessTouchInjector.o"))
 swift_cmd.extend(mod_objs)
 swift_cmd.extend(["-o", str(build_tmp / "StebeLayerExporterHostRaw")])
 
@@ -605,7 +493,6 @@ for res in plan["bundleResources"]:
 PY
 
     mkdir -p "$CACHE_DIR"
-    cp "$BUILD_TMP/DynamicTypeAndCoreText.dylib" "$DYLIB_PATH"
     if [[ -d "$APP_BUNDLE" ]]; then
         rm -r "$APP_BUNDLE"
     fi
@@ -615,21 +502,13 @@ PY
     fi
 fi
 
-# Run headless Mac Catalyst explorer + exporter (zero Simulator, ~35 MB RAM).
-STEBE_APP_DIR="$APP_DIR" \
-STEBE_AST_REPORT_PATH="$AST_PATH" \
-STEBE_EXPORT_OUTPUT_DIR="$OUT_DIR/renders" \
-DYLD_INSERT_LIBRARIES="$DYLIB_PATH" \
-    "$HOST_BIN"
+python3 - "$OUT_DIR/host.json" "$HOST_BIN" "$KIT_DIR/run/Interposer.dylib" "$APP_DIR" <<'PY'
+import json, pathlib, sys
 
-if [[ -f "$OUT_DIR/renders/derived_runtime_manifest.json" ]]; then
-    mv "$OUT_DIR/renders/derived_runtime_manifest.json" "$OUT_DIR/derived_runtime_manifest.json"
-fi
-
-if [[ "${STEBE_SKIP_VISUAL_PROOF:-0}" != "1" ]] && command -v go >/dev/null 2>&1; then
-    PROOF_BIN="$CACHE_ROOT/stebe-visual-proof"
-    if [[ ! -x "$PROOF_BIN" || "$REPO_ROOT/internal/visualproof/visual_proof_renderer.go" -nt "$PROOF_BIN" || "$REPO_ROOT/cmd/stebe-visual-proof/main.go" -nt "$PROOF_BIN" ]]; then
-        (cd "$REPO_ROOT" && go build -o "$PROOF_BIN" ./cmd/stebe-visual-proof)
-    fi
-    "$PROOF_BIN" --renders-dir "$OUT_DIR/renders"
-fi
+out, executable, interposer, app_dir = sys.argv[1:]
+pathlib.Path(out).write_text(json.dumps({
+    "executable": executable,
+    "insertLibraries": [interposer],
+    "environment": {"STEBE_APP_DIR": app_dir},
+}))
+PY

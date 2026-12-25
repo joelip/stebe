@@ -4,12 +4,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/joshp123/stebe/gen/go/stebev1"
 	"github.com/joshp123/stebe/internal/analyzer"
@@ -94,7 +98,11 @@ func runBuildCommand(args []string) int {
 		return 2
 	}
 
+	// Without this, Ctrl-C would leave app hosts, Chrome and temporary folders behind.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	res, err := builder.BuildApplicationArtifacts(builder.BuildApplicationOptions{
+		Context:            ctx,
 		AppDirectory:       pos[0],
 		OutputDirectory:    *outDir,
 		SkipRender:         *skipRender,
@@ -117,12 +125,15 @@ func runBuildCommand(args []string) int {
 	} else {
 		fmt.Printf("  Renders:       %d HTML/Protobuf screen variants exported\n", len(res.Graph.RenderedFragments))
 		if res.VisualParity != nil {
-			fmt.Printf("  Visual Parity: %d Chrome PNG proofs (avg content diff %.2f%%, max %.2f%%)\n",
-				res.VisualParity.ScreenCount, res.VisualParity.AverageContentDiffPct, res.VisualParity.MaxContentDiffPct)
+			fmt.Printf("  Visual Parity: %d Chrome PNG proofs, one per state (avg content diff %.2f%%, max %.2f%%); %d other variants not compared\n",
+				res.VisualParity.ScreenCount, res.VisualParity.AverageContentDiffPct, res.VisualParity.MaxContentDiffPct, res.VisualParity.UnprovenVariantCount)
 		}
 		if res.ContactSheetPath != "" {
 			fmt.Printf("  Contact Sheet: %s\n", res.ContactSheetPath)
 		}
+	}
+	for _, w := range res.Warnings {
+		fmt.Printf("  Warning:       %s\n", w)
 	}
 	return 0
 }
@@ -163,6 +174,9 @@ func runXcodePhaseCommand(args []string) int {
 			var g stebev1.ApplicationScreenGraph
 			if proto.Unmarshal(rawPb, &g) == nil && g.SourceTreeHash == curHash && len(g.RenderedFragments) > 0 {
 				fmt.Printf("stebe xcode-phase: bundle already in sync (%s, hash %s)\n", g.BuildId, curHash)
+				for _, w := range builder.PublishedWarnings(absOut) {
+					fmt.Printf("stebe xcode-phase: warning: %s\n", w)
+				}
 				return 0
 			}
 		}
@@ -236,7 +250,10 @@ func runServeCommand(args []string) int {
 		return 2
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	srv, err := server.NewSpatialCanvasHTTPServer(server.SpatialCanvasServerConfig{
+		Context:            ctx,
 		AppDirectory:       pos[0],
 		OutputDirectory:    *outDir,
 		CanvasDirectory:    *canvasDir,
@@ -250,7 +267,13 @@ func runServeCommand(args []string) int {
 	defer srv.Close()
 
 	fmt.Printf("Stebe Spatial Viewer listening on http://%s (live Swift source sync enabled)\n", *listenAddr)
-	if err := http.ListenAndServe(*listenAddr, srv.Handler()); err != nil {
+	httpServer := &http.Server{Addr: *listenAddr, Handler: srv.Handler()}
+	go func() {
+		<-ctx.Done()
+		srv.WaitForBuild() // It removes its hosts and temporary folders.
+		_ = httpServer.Close()
+	}()
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "stebe serve error: %v\n", err)
 		return 1
 	}

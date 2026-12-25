@@ -1,9 +1,9 @@
 // Package builder orchestrates the single-source zero-wrapper Stebe compiler pipeline:
-//   1. SwiftSyntax AST extraction (`ast_analysis.json`)
-//   2. Headless Mac Catalyst mounted graph exploration + CoreText HTML fragment export (`run_exporter.sh`)
-//   3. Built-in headless Chrome PNG contact sheets & Catalyst-vs-HTML pixel parity (`visualproof`)
-//   4. Atomic publication of binary Protobuf manifests (`application_screen_graph.pb`,
-//      `sample_data_scenarios.pb`, `renders/*.element_boxes.pb`) and dense agent text map (`map.txt`).
+//  1. SwiftSyntax AST extraction (`ast_analysis.json`)
+//  2. Headless Mac Catalyst mounted graph exploration + CoreText HTML fragment export (`host_engine.go`, `hostpool`)
+//  3. Built-in headless Chrome PNG contact sheets & Catalyst-vs-HTML pixel parity (`visualproof`)
+//  4. Atomic publication of binary Protobuf manifests (`application_screen_graph.pb`,
+//     `sample_data_scenarios.pb`, `renders/*.element_boxes.pb`) and dense agent text map (`map.txt`).
 package builder
 
 import (
@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -29,6 +28,8 @@ import (
 
 // BuildApplicationOptions configures a Stebe build invocation.
 type BuildApplicationOptions struct {
+	// Context stops the build and its child processes. The default never does.
+	Context             context.Context
 	AppDirectory        string
 	OutputDirectory     string
 	SkipRender          bool
@@ -36,6 +37,13 @@ type BuildApplicationOptions struct {
 	AnalyzerScriptPath  string
 	ExporterScriptPath  string
 	PreRenderedBoxesDir string
+}
+
+func (o BuildApplicationOptions) context() context.Context {
+	if o.Context != nil {
+		return o.Context
+	}
+	return context.Background()
 }
 
 // BuildApplicationResult holds the compiled Protobuf manifests and output locations.
@@ -53,6 +61,8 @@ type BuildApplicationResult struct {
 	RenderSkipped            bool
 	InspectedRenderedBoxSets int
 	PublishedSnapshot        bool
+	// Warnings lists renders that are missing or uncertain. The build still succeeds.
+	Warnings []string
 }
 
 // ExternalBuildStatusFile records the latest build outcome in `<outDir>/build_status.json` so a failed
@@ -63,6 +73,8 @@ type ExternalBuildStatusFile struct {
 	SourceTreeHash  string `json:"sourceTreeHash"`
 	ErrorMessage    string `json:"error,omitempty"`
 	UpdatedAtUnixMs int64  `json:"updatedAtUnixMs"`
+	// Warnings lets `stebe xcode-phase` repeat them when the output is already in sync.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // ResolveDefaultOutputDirectory computes `<appDir>/.stebe-out` (or `<parent>/.stebe-out` when `<appDir>` is an `.xcodeproj` / `project.xcproj`).
@@ -87,6 +99,7 @@ func writeExternalBuildStatus(absOutDir string, st ExternalBuildStatusFile) {
 // BuildApplicationArtifacts compiles an untouched SwiftUI application + scenarios into an isolated
 // staging directory and atomically swaps the published output bundle on success.
 func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicationResult, retErr error) {
+	timer := newStageTimer()
 	absAppDir, isProjTarget, _, err := analyzer.InspectTargetInputPath(opts.AppDirectory)
 	if err != nil {
 		return nil, fmt.Errorf("resolve app directory: %w", err)
@@ -132,6 +145,7 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 		return nil, fmt.Errorf("hash Swift sources: %w", err)
 	}
 
+	timer.done("hash sources")
 	nowMs := time.Now().UnixMilli()
 	buildID := fmt.Sprintf("b-%s-%d", sourceHash[:8], nowMs%1000000)
 
@@ -140,6 +154,7 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 	if err != nil {
 		return nil, err
 	}
+	timer.done("analyse sources")
 	astPath := filepath.Join(stagingDir, "ast_analysis.json")
 	if err := os.WriteFile(astPath, astRawJSON, 0o644); err != nil {
 		return nil, fmt.Errorf("write ast_analysis.json: %w", err)
@@ -153,30 +168,21 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 
 	// 2. Run headless Mac Catalyst explorer & CoreText HTML exporter unless --skip-render was passed.
 	var runtimeManifest *analyzer.DerivedRuntimeManifest
+	var browser *visualproof.Browser
 	if opts.SkipRender {
 		res.RenderSkipped = true
 	} else {
-		exporterScript := opts.ExporterScriptPath
-		if exporterScript == "" {
-			exporterScript = analyzer.ResolveRepoScriptPath(absAppDir, filepath.Join("swift", "StebeLayerExporter", "run_exporter.sh"))
+		if !opts.SkipVisualProof {
+			// Launch Chrome early so that it is ready when the renders are.
+			if chromePath := visualproof.LocateChrome(); chromePath != "" {
+				if browser, err = visualproof.StartBrowser(chromePath); err != nil {
+					return nil, err
+				}
+				defer browser.Close()
+			}
 		}
-		if exporterScript == "" {
-			return nil, fmt.Errorf("StebeLayerExporter script (swift/StebeLayerExporter/run_exporter.sh) not found; pass --skip-render for static-only AST output")
-		}
-		if _, statErr := os.Stat(exporterScript); statErr != nil {
-			return nil, fmt.Errorf("StebeLayerExporter script %q not found: %w", exporterScript, statErr)
-		}
-
-		cmd := exec.Command(exporterScript, absAppDir, stagingDir)
-		cmd.Env = append(os.Environ(),
-			"STEBE_AST_REPORT_PATH="+astPath,
-			"STEBE_SKIP_VISUAL_PROOF=1",
-		)
-		outBytes, execErr := cmd.CombinedOutput()
-		res.ExporterInvoked = true
-		res.ExporterOutput = string(outBytes)
-		if execErr != nil {
-			return nil, fmt.Errorf("StebeLayerExporter failed (%s): %w\n%s", exporterScript, execErr, string(outBytes))
+		if err := exportApp(opts, absAppDir, stagingDir, astPath, res, timer); err != nil {
+			return nil, err
 		}
 
 		runtimePath := filepath.Join(stagingDir, "derived_runtime_manifest.json")
@@ -203,10 +209,10 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 	parityByFragment := map[string]visualproof.ScreenParityResult{}
 	if !res.RenderSkipped && !opts.SkipVisualProof {
 		if _, mErr := os.Stat(filepath.Join(rendersDir, "render_manifest.json")); mErr == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			ctx, cancel := context.WithTimeout(opts.context(), 3*time.Minute)
 			parityReport, pErr := visualproof.GenerateVisualProofs(ctx, visualproof.Options{
 				RendersDir: rendersDir,
-				MaxWorkers: 4,
+				Browser:    browser,
 			})
 			cancel()
 			if pErr != nil {
@@ -214,10 +220,15 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 			}
 			res.VisualParity = parityReport
 			for _, sp := range parityReport.Screens {
+				if sp.ErrorMessage != "" {
+					res.Warnings = append(res.Warnings, "no Chrome proof: "+sp.FragmentHtmlPath+": "+sp.ErrorMessage)
+				}
 				parityByFragment["renders/"+sp.FragmentHtmlPath] = sp
 			}
 		}
 	}
+
+	timer.done("chrome proofs")
 
 	// 4. Assemble unified Protobuf ApplicationScreenGraph & SampleDataScenarioManifest.
 	graph, scenarioManifest := analyzer.AssembleApplicationScreenGraph(
@@ -267,10 +278,12 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 		BuildID:         buildID,
 		SourceTreeHash:  sourceHash,
 		UpdatedAtUnixMs: nowMs,
+		Warnings:        res.Warnings,
 	})
 
 	res.Graph = graph
 	res.ScenarioManifest = scenarioManifest
+	timer.done("assemble and publish")
 	res.PublishedSnapshot = true
 	return res, nil
 }

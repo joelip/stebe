@@ -21,20 +21,7 @@ SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 IOS_SDK_VERSION="${STEBE_IOS_SDK_VERSION:-$(xcrun --sdk iphoneos --show-sdk-version)}"
 TARGET_TRIPLE="arm64-apple-ios${IOS_SDK_VERSION}"
 
-echo "==> Compiling IosCoreTextDynamicTypeInterposer.c"
-xcrun --sdk iphoneos clang \
-    -isysroot "$SDK_PATH" \
-    -target "$TARGET_TRIPLE" \
-    -dynamiclib \
-    "$SCRIPT_DIR/IosCoreTextDynamicTypeInterposer.c" \
-    -framework CoreText \
-    -framework CoreFoundation \
-    -Wl,-undefined,dynamic_lookup \
-    -o "$WORK_DIR/IosDynamicTypeRaw.dylib"
-
-"$SCRIPT_DIR/retag_ios_macho_to_catalyst.sh" \
-    "$WORK_DIR/IosDynamicTypeRaw.dylib" \
-    "$WORK_DIR/DynamicType.dylib"
+KIT_DIR="$("$SCRIPT_DIR/build_kit.sh")"
 
 echo "==> Compiling StebeLayerExporter + SelfTest with swiftc ($TARGET_TRIPLE)"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
@@ -46,11 +33,8 @@ xcrun --sdk iphoneos swiftc \
     -swift-version 5 \
     -parse-as-library \
     -module-name StebeLayerExporterSelfTest \
-    "$REPO_ROOT/swift/StebeFramework/ApplicationContract.swift" \
-    "$SCRIPT_DIR/InvisibleCatalystHost.swift" \
-    "$SCRIPT_DIR/IphoneSystemColourPalette.swift" \
-    "$SCRIPT_DIR/LiveLayerToHtmlFragmentExporter.swift" \
-    "$SCRIPT_DIR/StebeExporterHarnessMain.swift" \
+    -I "$KIT_DIR" -Xfrontend -import-module -Xfrontend StebeKit "$KIT_DIR/libStebeKit.dylib" \
+    -Xlinker -rpath -Xlinker "$KIT_DIR/run" \
     "$SCRIPT_DIR/SelfTest/SelfTestScreenRegistry.swift" \
     -o "$WORK_DIR/StebeLayerExporterHostRaw"
 
@@ -62,7 +46,7 @@ codesign -s - --force "$APP_BUNDLE" >/dev/null 2>&1
 
 echo "==> Running headless Mac Catalyst render host (zero Simulator)"
 mkdir -p "$OUT_DIR"
-DYLD_INSERT_LIBRARIES="$WORK_DIR/DynamicType.dylib" \
+DYLD_INSERT_LIBRARIES="$KIT_DIR/run/Interposer.dylib" \
 STEBE_EXPORT_OUTPUT_DIR="$OUT_DIR" \
     "$APP_BUNDLE/Contents/MacOS/StebeLayerExporterHost"
 

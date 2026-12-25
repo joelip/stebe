@@ -596,6 +596,113 @@ void stebe_free_coretext_capture_json(char *ptr) {
     if (ptr) free(ptr);
 }
 
+// SwiftUI only builds its accessibility tree when automation is on, and Reduce Motion removes crossfades.
+// Answering these reads here keeps both limited to the host process.
+extern unsigned char _AXSAutomationEnabled(void);
+extern unsigned char _AXSReduceMotionEnabled(void);
+extern unsigned char _AXSApplicationAccessibilityEnabled(void);
+extern unsigned char _AXSAccessibilityEnabled(void);
+static unsigned char stebe_ax_enabled(void) { return 1; }
+
+// Hosts must agree on what an app shows. Apps sort and name things by random identifiers, so random numbers
+// that app code asks for come from a fixed sequence. Everything else keeps real randomness.
+#include <Security/SecRandom.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <stdatomic.h>
+#include <uuid/uuid.h>
+
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+
+typedef struct { uintptr_t start, end; } stebe_code_range_t;
+static char g_app_bundle[4096];
+static stebe_code_range_t g_app_code[512];
+static atomic_int g_app_code_count;
+static uint64_t g_random_state = 0x5374656265ULL;
+static pthread_mutex_t g_random_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/// Remembers where the app's own code is. Asking dladdr on every call takes 0.1 ms in a large debug build.
+static void stebe_note_image(const struct mach_header *header, intptr_t slide) {
+    size_t cache_length = 0;
+    uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&cache_length), address = (uintptr_t)header;
+    if (address >= cache && address < cache + cache_length) return;
+    Dl_info info;
+    if (dladdr(header, &info) == 0 || info.dli_fname == NULL || strstr(info.dli_fname, g_app_bundle) == NULL) return;
+    unsigned long size = 0;
+    uint8_t *text = getsegmentdata((const struct mach_header_64 *)header, "__TEXT", &size);
+    int index = atomic_load(&g_app_code_count); // dyld makes these calls one at a time
+    if (text == NULL || index >= (int)(sizeof(g_app_code) / sizeof(g_app_code[0]))) return;
+    g_app_code[index] = (stebe_code_range_t){ (uintptr_t)text, (uintptr_t)text + size };
+    atomic_store(&g_app_code_count, index + 1);
+}
+
+__attribute__((constructor)) static void stebe_find_app_bundle(void) {
+    char path[4096];
+    uint32_t size = sizeof(path);
+    if (getenv("STEBE_ROLE") == NULL || _NSGetExecutablePath(path, &size) != 0) return;
+    char *end = strstr(path, ".app/");
+    if (end == NULL) return;
+    end[5] = 0;
+    strlcpy(g_app_bundle, path, sizeof(g_app_bundle));
+    _dyld_register_func_for_add_image(stebe_note_image);
+}
+
+/// Looks a few frames up, because Foundation and the Swift library ask on the app's behalf.
+static int stebe_app_wants_random(void) {
+    int ranges = atomic_load(&g_app_code_count);
+    if (ranges == 0) return 0;
+    void *frames[9];
+    int count = backtrace(frames, 9);
+    for (int i = 2; i < count; i++) {
+        uintptr_t address = (uintptr_t)frames[i];
+        for (int j = 0; j < ranges; j++) {
+            if (address >= g_app_code[j].start && address < g_app_code[j].end) return 1;
+        }
+    }
+    return 0;
+}
+
+static void stebe_fill_random(void *buffer, size_t count) {
+    pthread_mutex_lock(&g_random_mutex);
+    for (size_t offset = 0; offset < count; offset += 8) {
+        uint64_t z = (g_random_state += 0x9E3779B97F4A7C15ULL); // SplitMix64
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= z >> 31;
+        memcpy((char *)buffer + offset, &z, count - offset < 8 ? count - offset : 8);
+    }
+    pthread_mutex_unlock(&g_random_mutex);
+}
+
+static void stebe_arc4random_buf(void *buffer, size_t count) {
+    if (stebe_app_wants_random()) stebe_fill_random(buffer, count); else arc4random_buf(buffer, count);
+}
+static uint32_t stebe_arc4random(void) {
+    uint32_t value;
+    if (!stebe_app_wants_random()) return arc4random();
+    stebe_fill_random(&value, sizeof(value));
+    return value;
+}
+static uint32_t stebe_arc4random_uniform(uint32_t bound) {
+    uint64_t value;
+    if (bound < 2 || !stebe_app_wants_random()) return arc4random_uniform(bound);
+    stebe_fill_random(&value, sizeof(value));
+    return (uint32_t)(value % bound);
+}
+static void stebe_uuid_generate_random(uuid_t out) {
+    if (!stebe_app_wants_random()) { uuid_generate_random(out); return; }
+    stebe_fill_random(out, 16);
+    out[6] = (out[6] & 0x0F) | 0x40;
+    out[8] = (out[8] & 0x3F) | 0x80;
+}
+static int stebe_SecRandomCopyBytes(SecRandomRef random, size_t count, void *bytes) {
+    if (!stebe_app_wants_random()) return SecRandomCopyBytes(random, count, bytes);
+    stebe_fill_random(bytes, count);
+    return 0;
+}
+
 typedef struct {
     const void *replacement;
     const void *replacee;
@@ -615,5 +722,14 @@ static const stebe_dyld_interpose_entry_t stebe_coretext_interposers[]
         { (const void *)stebe_CTFramesetterCreateWithAttributedString, (const void *)CTFramesetterCreateWithAttributedString },
         { (const void *)stebe_CTFramesetterCreateFrame, (const void *)CTFramesetterCreateFrame },
         { (const void *)stebe_CTLineCreateTruncatedLine, (const void *)CTLineCreateTruncatedLine },
+        { (const void *)stebe_ax_enabled, (const void *)_AXSAutomationEnabled },
+        { (const void *)stebe_ax_enabled, (const void *)_AXSReduceMotionEnabled },
+        { (const void *)stebe_ax_enabled, (const void *)_AXSApplicationAccessibilityEnabled },
+        { (const void *)stebe_ax_enabled, (const void *)_AXSAccessibilityEnabled },
         { (const void *)stebe_CTLineDraw, (const void *)CTLineDraw },
+        { (const void *)stebe_arc4random_buf, (const void *)arc4random_buf },
+        { (const void *)stebe_arc4random, (const void *)arc4random },
+        { (const void *)stebe_arc4random_uniform, (const void *)arc4random_uniform },
+        { (const void *)stebe_uuid_generate_random, (const void *)uuid_generate_random },
+        { (const void *)stebe_SecRandomCopyBytes, (const void *)SecRandomCopyBytes },
     };

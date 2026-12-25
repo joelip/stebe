@@ -70,6 +70,7 @@ private struct LoadedAstPresentation: Decodable {
 private struct LoadedAstView: Decodable {
     let typeName: String
     let classification: String
+    let hasNavigationTitle: Bool?
     let directUiStringLiterals: [String]
     let transitiveCopySymbols: [String]
     let transitiveComponents: [String]?
@@ -106,10 +107,11 @@ public struct RuntimeRectRecord: Codable, Sendable {
     public let height: Double
 
     public init(rect: CGRect) {
-        self.x = (Double(rect.origin.x) * 10).rounded() / 10
-        self.y = (Double(rect.origin.y) * 10).rounded() / 10
-        self.width = (Double(rect.size.width) * 10).rounded() / 10
-        self.height = (Double(rect.size.height) * 10).rounded() / 10
+        func rounded(_ value: CGFloat) -> Double { value.isFinite ? (Double(value) * 10).rounded() / 10 : 0 }
+        self.x = rounded(rect.origin.x)
+        self.y = rounded(rect.origin.y)
+        self.width = rounded(rect.size.width)
+        self.height = rounded(rect.size.height)
     }
 }
 
@@ -210,6 +212,12 @@ public struct DerivedRuntimeApplicationManifest: Codable, Sendable {
     public let unverifiedSites: [RuntimeUnverifiedSiteRecord]
 }
 
+@_silgen_name("stebe_take_system_screen")
+private func stebeTakeSystemScreen() -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("stebe_take_opened_menu")
+private func stebeTakeOpenedMenu() -> UIMenu?
+
 // MARK: - Device-Agnostic Semantic Replay Steps
 
 public enum ReplayStep: Codable, Hashable, Sendable {
@@ -222,7 +230,24 @@ public enum ReplayStep: Codable, Hashable, Sendable {
     case invokeMenuProbeItem(menuSite: String, actionTitle: String, ordinal: Int)
     case invokeProbeContextAction(callSiteId: String, ordinal: Int, label: String)
     case activateAccessibilityElement(identifier: String, label: String, ordinal: Int, scrollToBottomFirst: Bool)
+    /// Uses a control that opens a menu, and then an item of that menu.
+    case openMenuAndSelect(identifier: String, label: String, ordinal: Int, scrollToBottomFirst: Bool, itemIndex: Int, itemTitle: String)
+    /// Selects a UIKit table or collection cell through its delegate, like a tap that lands on the cell.
+    case selectCell(listIndex: Int, section: Int, item: Int, label: String)
+    case invokeAlertAction(index: Int, title: String)
     case tapNormalizedForegroundPoint(nx: Double, ny: Double, label: String, scrollToBottomFirst: Bool)
+
+    /// Names the control in messages.
+    var label: String {
+        switch self {
+        case .popNavigationBack: "Back"
+        case let .selectTab(_, text), let .selectSegment(_, _, text), let .toggleSwitch(_, text), let .stepValue(_, _, text),
+             let .invokeMenuAction(_, _, text), let .invokeMenuProbeItem(_, text, _), let .invokeProbeContextAction(_, _, text),
+             let .activateAccessibilityElement(_, text, _, _), let .openMenuAndSelect(_, _, _, _, _, text), let .selectCell(_, _, _, text), let .invokeAlertAction(_, text),
+             let .tapNormalizedForegroundPoint(_, _, text, _):
+            text
+        }
+    }
 }
 
 public struct DiscoveredRenderJobSpec {
@@ -231,6 +256,7 @@ public struct DiscoveredRenderJobSpec {
     public let stateId: String
     public let replaySteps: [ReplayStep]
     public let requiresBottomScrollForState: Bool
+    public let isUIKit: Bool
 }
 
 public struct MountedExplorationOutput {
@@ -318,16 +344,34 @@ private enum ExplorerCoreTextReader {
 @MainActor
 public final class MountedGraphExplorer {
     private let app: any StebeApplicationScenarios
-    private var lockedAppearance: String = ""
+    /// Set by the sources or, for injected apps, by the first replay that reports a locked window.
+    private(set) var lockedAppearance: String = ""
     private var astViewsByName: [String: LoadedAstView] = [:]
     private var astScreenNames: Set<String> = []
+    /// The view that the app's `WindowGroup` contains: the first one to run when the app starts.
+    private var rootViewName = ""
     private var astRootViewNames: [String] = []
     private var astTabTargetsInOrder: [String] = []
     private var astExpectedStringsByView: [String: [String]] = [:]
     private var astRelevantFilesByView: [String: Set<String>] = [:]
 
-    public init(app: any StebeApplicationScenarios) {
+    // Broker state. `onDiscoveredSpec` lets rendering start while exploration is still running.
+    private let usesBroker: Bool
+    private let onDiscoveredSpec: ((DiscoveredRenderJobSpec) -> Void)?
+    private var replayResults: [String: ReplayResult] = [:]
+    private var requestedReplays: [String: (scenario: StebeScenario, path: [ReplayStep], source: ResolvedScreenSnapshot?)] = [:]
+    private var replayFailures: [String: String] = [:]
+    private var speculatedStates: [String: Set<String>] = [:]
+    private var consumedBranches = Set<String>()
+
+    public init(
+        app: any StebeApplicationScenarios,
+        usesBroker: Bool = false,
+        onDiscoveredSpec: ((DiscoveredRenderJobSpec) -> Void)? = nil
+    ) {
         self.app = app
+        self.usesBroker = usesBroker
+        self.onDiscoveredSpec = onDiscoveredSpec
         loadAstMetadataIfAvailable()
     }
 
@@ -429,6 +473,182 @@ public final class MountedGraphExplorer {
         return arr
     }
 
+    // MARK: - Brokered replays
+    //
+    // The search below stays strictly sequential, so its output does not depend on worker timing.
+    // Workers only compute `(scenario, path) -> result`, and likely next paths are requested early.
+
+    struct ReplayRequest: Codable {
+        let scenarioId: String
+        let path: [ReplayStep]
+        /// What the last step must start from. Nil for the first screen.
+        let source: SourceScreen?
+    }
+
+    /// Identifies the content of a screen through its accessibility elements.
+    /// That is much cheaper than a full snapshot, and also notices different data in the same state.
+    struct SourceScreen: Codable {
+        let name: String
+        let digest: String
+        /// Ignores digits, for clocks and counters.
+        let looseDigest: String
+        let isEmpty: Bool
+
+        init(name: String, elements: String, sheetDepth: Int, navDepth: Int, tabIndex: Int) {
+            self.name = name
+            let position = "|\(sheetDepth)|\(navDepth)|\(tabIndex)"
+            isEmpty = elements.isEmpty
+            digest = MountedGraphExplorer.shortHexHash(elements + position, length: 16)
+            looseDigest = MountedGraphExplorer.shortHexHash(elements.filter { !$0.isNumber } + position, length: 16)
+        }
+
+        init(_ snapshot: ResolvedScreenSnapshot) {
+            self.init(
+                name: "\(snapshot.screenSiteId)#\(snapshot.stateId)", elements: snapshot.fullForegroundDigest,
+                sheetDepth: snapshot.sheetDepth, navDepth: snapshot.navDepth, tabIndex: snapshot.tabIndex
+            )
+        }
+    }
+
+    struct ReplayResult: Codable {
+        let snapshot: ResolvedScreenSnapshot
+        let candidates: [CandidateInteraction]
+        let unverified: [UnverifiedControlNotice]
+        let lastTappedButtonSite: String
+        let lastStepBranchSignature: String
+        let executedBranches: [String]
+        /// Why this result cannot be trusted, or empty. App singletons survive between replays in a worker,
+        /// so a replay can start somewhere else than the coordinator thinks.
+        var divergence = ""
+        /// The system screen (share sheet, photo picker and so on) that the last step tried to show.
+        var systemScreen = ""
+        /// Titles of the enabled items when the last step opened a menu. Disabled ones are empty.
+        var openedMenu: [String] = []
+        /// Set when the app itself forces light or dark mode on its window.
+        var appearanceLock = ""
+    }
+
+    /// `isLastAttempt` accepts screens that only differ in numbers, because a clean process shows those too.
+    func performReplay(_ request: ReplayRequest, isLastAttempt: Bool, in window: UIWindow) -> ReplayResult? {
+        guard let scenario = app.scenarios.first(where: { $0.scenarioIdentifier == request.scenarioId }) else { return nil }
+        return mountAndReplay(
+            scenario: scenario, steps: request.path, exercisedGlobalMenuTitles: [],
+            source: request.source.map { ($0, isLastAttempt) }, in: window
+        )
+    }
+
+    /// Mounts a state for rendering and reports which state was reached, and any step that could not be performed.
+    func mountForRender(
+        scenario: StebeScenario,
+        steps: [ReplayStep],
+        wrapRoot: (AnyView) -> AnyView,
+        in window: UIWindow
+    ) -> (screenSiteId: String, stateId: String, divergence: String) {
+        let result = mountAndReplay(
+            scenario: scenario, steps: steps, exercisedGlobalMenuTitles: [],
+            harvestInteractions: false, forExport: true, wrapRoot: wrapRoot, in: window
+        )
+        return (result.snapshot.screenSiteId, result.snapshot.stateId, result.divergence)
+    }
+
+    private func replayKey(_ scenario: StebeScenario, _ path: [ReplayStep]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let encoded = (try? encoder.encode(path)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        return Self.shortHexHash("\(scenario.scenarioIdentifier)|\(encoded)", length: 16)
+    }
+
+    private func requestReplay(_ scenario: StebeScenario, _ path: [ReplayStep], from source: ResolvedScreenSnapshot? = nil) {
+        let key = replayKey(scenario, path)
+        guard requestedReplays[key] == nil else { return }
+        requestedReplays[key] = (scenario, path, source)
+        HostWire.send(HostWire.Envelope(
+            kind: "replay", id: key, fresh: path.isEmpty,
+            payload: ReplayRequest(scenarioId: scenario.scenarioIdentifier, path: path, source: source.map(SourceScreen.init))
+        ))
+    }
+
+    /// Moves a queued replay ahead of the speculative ones.
+    private func needReplay(_ scenario: StebeScenario, _ path: [ReplayStep]) {
+        let key = replayKey(scenario, path)
+        guard replayResults[key] == nil, replayFailures[key] == nil else { return }
+        HostWire.send(HostWire.Envelope<Bool>(kind: "need", id: key))
+    }
+
+    /// Returns nil when the replay crashed or timed out in two separate processes. `replayFailures` has the reason.
+    private func brokeredReplay(_ scenario: StebeScenario, _ path: [ReplayStep], exercisedGlobalMenuTitles: Set<String>) -> ReplayResult? {
+        let key = replayKey(scenario, path)
+        requestReplay(scenario, path)
+        needReplay(scenario, path)
+        while replayResults[key] == nil {
+            if replayFailures[key] != nil { return nil }
+            guard let data = HostWire.receive(),
+                  let reply = try? HostWire.decoder.decode(HostWire.Envelope<ReplayResult>.self, from: data)
+            else {
+                fputs("stebe-host: the broker closed the connection during exploration\n", stderr)
+                exit(1)
+            }
+            guard let origin = requestedReplays[reply.id] else { continue }
+            guard let result = reply.payload, reply.ok else {
+                replayFailures[reply.id] = reply.error
+                continue
+            }
+            replayResults[reply.id] = result
+            if lockedAppearance.isEmpty { lockedAppearance = result.appearanceLock }
+            guard result.divergence.isEmpty else { continue }
+            for step in Self.menuItemSteps(openedBy: origin.path.last, titles: result.openedMenu) {
+                requestReplay(origin.scenario, origin.path.dropLast() + [step], from: origin.source)
+            }
+            let scenarioId = origin.scenario.scenarioIdentifier
+            let state = "\(result.snapshot.screenSiteId)#\(result.snapshot.stateId)"
+            if origin.scenario.exploreTransitions,
+               origin.path.count < origin.scenario.maxExplorationDepth,
+               speculatedStates[scenarioId, default: []].count < origin.scenario.maxExploredStates,
+               speculatedStates[scenarioId, default: []].insert(state).inserted
+            {
+                for candidate in result.candidates {
+                    requestReplay(origin.scenario, origin.path + [candidate.step], from: result.snapshot)
+                }
+            }
+        }
+        guard let result = replayResults[key] else { return nil }
+        consumedBranches.formUnion(result.executedBranches)
+        // Workers do not know which menu titles were already exercised, so apply that filter here.
+        let candidates = result.candidates.filter { candidate in
+            guard result.snapshot.tabIndex > 0 else { return true }
+            switch candidate.step {
+            case let .invokeMenuAction(_, _, title), let .invokeMenuProbeItem(_, title, _):
+                return !exercisedGlobalMenuTitles.contains(title)
+            default:
+                return true
+            }
+        }
+        return ReplayResult(
+            snapshot: result.snapshot, candidates: candidates, unverified: result.unverified,
+            lastTappedButtonSite: result.lastTappedButtonSite,
+            lastStepBranchSignature: result.lastStepBranchSignature,
+            executedBranches: result.executedBranches,
+            divergence: result.divergence,
+            systemScreen: result.systemScreen,
+            openedMenu: result.openedMenu
+        )
+    }
+
+    /// Selecting an item is one step together with opening its menu, because an open menu is not a screen.
+    private static func menuItemSteps(openedBy step: ReplayStep?, titles: [String]) -> [ReplayStep] {
+        guard case let .activateAccessibilityElement(identifier, label, ordinal, scrollToBottomFirst) = step else { return [] }
+        return titles.enumerated().filter { !$0.element.isEmpty }.prefix(10).map {
+            .openMenuAndSelect(
+                identifier: identifier, label: label, ordinal: ordinal, scrollToBottomFirst: scrollToBottomFirst,
+                itemIndex: $0.offset, itemTitle: $0.element
+            )
+        }
+    }
+
+    private func replayFailure(_ scenario: StebeScenario, _ path: [ReplayStep]) -> String {
+        replayFailures[replayKey(scenario, path)] ?? ""
+    }
+
     // MARK: - Public Exploration Loop
 
     public func explore(in window: UIWindow) -> MountedExplorationOutput {
@@ -495,16 +715,21 @@ public final class MountedGraphExplorer {
 
             let renderKey = "\(scenario.scenarioIdentifier)|\(snap.screenSiteId)|\(snap.stateId)"
             if seenRenderSpecKeys.insert(renderKey).inserted {
-                renderSpecs.append(
-                    DiscoveredRenderJobSpec(
-                        scenario: scenario,
-                        screenSiteId: snap.screenSiteId,
-                        stateId: snap.stateId,
-                        replaySteps: steps,
-                        requiresBottomScrollForState: false
-                    )
+                let spec = DiscoveredRenderJobSpec(
+                    scenario: scenario,
+                    screenSiteId: snap.screenSiteId,
+                    stateId: snap.stateId,
+                    replaySteps: steps,
+                    requiresBottomScrollForState: false,
+                    isUIKit: snap.isUIKit
                 )
+                renderSpecs.append(spec)
+                onDiscoveredSpec?(spec)
             }
+        }
+
+        if usesBroker {
+            app.scenarios.forEach { requestReplay($0, []) }
         }
 
         for scenario in app.scenarios {
@@ -521,12 +746,17 @@ public final class MountedGraphExplorer {
                     continue
                 }
 
-                let mounted = mountAndReplay(
-                    scenario: scenario,
-                    steps: path,
-                    exercisedGlobalMenuTitles: exercisedGlobalMenuTitles,
-                    in: window
-                )
+                let replayed = usesBroker
+                    ? brokeredReplay(scenario, path, exercisedGlobalMenuTitles: exercisedGlobalMenuTitles)
+                    : mountAndReplay(scenario: scenario, steps: path, exercisedGlobalMenuTitles: exercisedGlobalMenuTitles, in: window)
+                guard let mounted = replayed else {
+                    if path.isEmpty {
+                        fputs("stebe-host: scenario \(scenario.scenarioIdentifier) could not show its first screen: \(replayFailure(scenario, path))\n", stderr)
+                        exit(1)
+                    }
+                    hitAnyLimit = true
+                    continue
+                }
                 let snap = mounted.snapshot
                 let stateVisitKey = "\(snap.screenSiteId)#\(snap.stateId)"
                 registerSnapshotAndRenderJob(snap, scenario: scenario, steps: path)
@@ -536,7 +766,7 @@ public final class MountedGraphExplorer {
                 }
                 exploredStatesInScenario += 1
 
-                for u in mounted.unverifiedControls {
+                for u in mounted.unverified {
                     recordUnverified(
                         RuntimeUnverifiedSiteRecord(
                             unverifiedId: "unv-\(unverifiedList.count + 1)",
@@ -561,7 +791,18 @@ public final class MountedGraphExplorer {
                 var outgoingLabels: [String] = []
                 var foldedDedupKeyByCallSiteBranch: [String: String] = [:]
 
-                for candidate in mounted.candidates {
+                if usesBroker {
+                    // Speculation may have reached this state by another path, so request the exact paths now.
+                    for candidate in mounted.candidates {
+                        requestReplay(scenario, path + [candidate.step], from: snap)
+                        needReplay(scenario, path + [candidate.step])
+                    }
+                }
+                var candidates = mounted.candidates
+                var nextCandidate = 0
+                while nextCandidate < candidates.count {
+                    let candidate = candidates[nextCandidate]
+                    nextCandidate += 1
                     if case let .invokeMenuAction(_, _, actionTitle) = candidate.step {
                         exercisedGlobalMenuTitles.insert(actionTitle)
                     } else if case let .invokeMenuProbeItem(_, actionTitle, _) = candidate.step {
@@ -569,16 +810,64 @@ public final class MountedGraphExplorer {
                     }
 
                     let nextPath = path + [candidate.step]
-                    let stepResult: (snapshot: ResolvedScreenSnapshot, tappedSite: String, stepBranchSig: String) = autoreleasepool {
-                        let m = mountAndReplay(
-                            scenario: scenario,
-                            steps: nextPath,
-                            exercisedGlobalMenuTitles: exercisedGlobalMenuTitles,
-                            harvestInteractions: false,
-                            in: window
-                        )
-                        return (m.snapshot, m.lastTappedButtonSite, m.lastStepBranchSignature)
+                    let replayedStep: ReplayResult? = autoreleasepool {
+                        usesBroker
+                            ? brokeredReplay(scenario, nextPath, exercisedGlobalMenuTitles: exercisedGlobalMenuTitles)
+                            : mountAndReplay(
+                                scenario: scenario,
+                                steps: nextPath,
+                                exercisedGlobalMenuTitles: exercisedGlobalMenuTitles,
+                                harvestInteractions: false,
+                                in: window
+                            )
                     }
+                    guard let m = replayedStep, m.divergence.isEmpty else {
+                        let crash = replayedStep == nil
+                        recordUnverified(
+                            RuntimeUnverifiedSiteRecord(
+                                unverifiedId: "unv-\(unverifiedList.count + 1)",
+                                screenSiteId: snap.screenSiteId,
+                                stateId: snap.stateId,
+                                unverifiedKind: crash ? "crashed_transition" : "unstable_transition",
+                                controlLabel: candidate.humanLabel,
+                                reason: crash
+                                    ? "The app crashed or hung twice while replaying this control: \(replayFailure(scenario, nextPath))"
+                                    : "This control could not be replayed reliably: \(replayedStep?.divergence ?? "")",
+                                relativeFilePath: "",
+                                startLine: 0,
+                                framePt: RuntimeRectRecord(rect: candidate.frame)
+                            )
+                        )
+                        continue
+                    }
+                    let menuItems = Self.menuItemSteps(openedBy: candidate.step, titles: m.openedMenu).map { step in
+                        CandidateInteraction(
+                            step: step,
+                            nodeId: "\(candidate.nodeId)-\(slugify(step.label))",
+                            actionKey: "menu.\(candidate.humanLabel).\(step.label)",
+                            humanLabel: step.label, frame: candidate.frame, kindHint: "",
+                            verificationSource: "verified_menu_action",
+                            requiresScroll: candidate.requiresScroll, foldedSiblingCount: 0
+                        )
+                    }
+                    if usesBroker { menuItems.forEach { requestReplay(scenario, path + [$0.step], from: snap) } }
+                    candidates.insert(contentsOf: menuItems, at: nextCandidate)
+                    if !m.systemScreen.isEmpty {
+                        recordUnverified(
+                            RuntimeUnverifiedSiteRecord(
+                                unverifiedId: "unv-\(unverifiedList.count + 1)",
+                                screenSiteId: snap.screenSiteId,
+                                stateId: snap.stateId,
+                                unverifiedKind: "system_screen",
+                                controlLabel: candidate.humanLabel,
+                                reason: "This opens the system \(m.systemScreen), which is not simulated.",
+                                relativeFilePath: "",
+                                startLine: 0,
+                                framePt: RuntimeRectRecord(rect: candidate.frame)
+                            )
+                        )
+                    }
+                    let stepResult = (snapshot: m.snapshot, tappedSite: m.lastTappedButtonSite, stepBranchSig: m.lastStepBranchSignature)
                     let dst = stepResult.snapshot
 
                     let snapshotChanged = (dst.screenSiteId != snap.screenSiteId)
@@ -684,7 +973,7 @@ public final class MountedGraphExplorer {
             window.rootViewController?.dismiss(animated: false)
         }
         window.rootViewController = nil
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        HeadlessSettler.settle(quiet: 0.004, cap: 0.02)
 
         // Sort root_tab regions and sites in actual UITabBar tabIndex order (zero hardcoded tab names!)
         siteOrder.sort { a, b in
@@ -708,6 +997,7 @@ public final class MountedGraphExplorer {
 
         var rawEdges = edgeOrder.compactMap { edgeByDedupKey[$0] }
         let unverifiedScreenIds = Set(unverifiedList.map(\.screenSiteId))
+        let uikitScreenIds = Set(stateRecordBySiteState.filter { $0.value.values.contains(where: \.isUIKit) }.keys)
 
         var flowSeeds: [StebeDeclaredFlow] = app.declaredFlows
         if flowSeeds.isEmpty {
@@ -764,7 +1054,7 @@ public final class MountedGraphExplorer {
             let flowHasUnverified = flowSites.contains { unverifiedScreenIds.contains($0) }
             let flowCov = flowHasUnverified
                 ? "GRAPH_COVERAGE_STATUS_UNVERIFIED"
-                : (hitAnyLimit ? "GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT" : "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED")
+                : (hitAnyLimit || flowSites.contains(where: uikitScreenIds.contains) ? "GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT" : "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED")
 
             derivedFlows.append(
                 RuntimeNamedFlowRecord(
@@ -780,7 +1070,7 @@ public final class MountedGraphExplorer {
 
         rawEdges = rawEdges.map { e in
             let srcUnv = unverifiedScreenIds.contains(e.sourceScreenSiteId)
-            let cov = hitAnyLimit && !srcUnv
+            let cov = (hitAnyLimit || uikitScreenIds.contains(e.sourceScreenSiteId)) && !srcUnv
                 ? "GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT"
                 : "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED"
             return RuntimeTransitionEdgeRecord(
@@ -836,7 +1126,7 @@ public final class MountedGraphExplorer {
             let siteCov: String
             if unverifiedScreenIds.contains(siteId) {
                 siteCov = "GRAPH_COVERAGE_STATUS_UNVERIFIED"
-            } else if hitAnyLimit {
+            } else if hitAnyLimit || uikitScreenIds.contains(siteId) {
                 siteCov = "GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT"
             } else {
                 siteCov = "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED"
@@ -856,7 +1146,7 @@ public final class MountedGraphExplorer {
             )
         }
 
-        let allExecutedBranches = Self.readStringArrayProbe(stebeCopyAllExecutedBranchesJson).sorted()
+        let allExecutedBranches = (usesBroker ? Array(consumedBranches) : Self.readStringArrayProbe(stebeCopyAllExecutedBranchesJson)).sorted()
 
         let manifest = DerivedRuntimeApplicationManifest(
             schemaVersion: 5,
@@ -889,51 +1179,25 @@ public final class MountedGraphExplorer {
 
     // MARK: - Replay Helpers Exposed to `StebeAppExportEntrypoint`
 
-    public static func settleInitialAsyncMount(in window: UIWindow, forExport: Bool = true) {
-        settleWindowLayout(window, duration: 0.03)
-        // Wait up to 450ms if root view loads data in an async `.task` (e.g. `Learner.load()`)
+    /// Waits for the first screen, including up to 450ms for content loaded by an async `.task`.
+    static func settleInitialAsyncMount(in window: UIWindow, forExport: Bool) {
+        settleWindowLayout(window, quiet: 0.008, cap: 0.05)
         let deadline = Date(timeIntervalSinceNow: 0.45)
         while Date() < deadline {
-            if let rootView = window.rootViewController?.view {
-                let nodes = collectAccessibilityNodes(in: rootView, window: window)
-                if !nodes.isEmpty {
-                    break
-                }
+            if let rootView = window.rootViewController?.view,
+               !collectAccessibilityNodes(in: rootView, window: window).isEmpty
+            {
+                break
             }
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            HeadlessSettler.settle(quiet: 0.02, cap: 0.02)
         }
-        if forExport {
-            // Pump multiple RunLoop + CATransaction turns so `@MainActor` `.task` state assignments
-            // (`ClipWaveform` `.m4a` loudness and `RecipePhotoView` thumbnails) flush their SwiftUI redraw!
-            for _ in 0..<5 {
-                settleWindowLayout(window, duration: 0.045)
-                CATransaction.flush()
-            }
-        } else {
-            settleWindowLayout(window, duration: 0.025)
-        }
-    }
-
-    public static func replaySteps(_ steps: [ReplayStep], in window: UIWindow) {
-        settleInitialAsyncMount(in: window, forExport: true)
-        for (idx, step) in steps.enumerated() {
-            stebeClearFrameProbes()
-            executeSingleStep(step, in: window)
-            let isLast = (idx == steps.count - 1)
-            if isLast {
-                for _ in 0..<8 {
-                    settleWindowLayout(window, duration: 0.05)
-                    CATransaction.flush()
-                }
-            } else {
-                settleWindowLayout(window, duration: 0.045)
-            }
-        }
+        // The quiet window is the floor for late async work, so exports wait longer than exploration.
+        settleWindowLayout(window, quiet: forExport ? 0.06 : 0.025, cap: forExport ? 0.6 : 0.15)
     }
 
     // MARK: - Internal Mounting, Probing & Control Harvesting
 
-    private struct ResolvedScreenSnapshot {
+    struct ResolvedScreenSnapshot: Codable {
         let scenarioId: String
         let regionId: String
         let regionTitle: String
@@ -950,9 +1214,11 @@ public final class MountedGraphExplorer {
         let sheetDepth: Int
         let navDepth: Int
         let tabIndex: Int
+        /// UIKit screens have no branch probes, so their coverage is never reported as exhaustive.
+        let isUIKit: Bool
     }
 
-    private struct CandidateInteraction {
+    struct CandidateInteraction: Codable {
         let step: ReplayStep
         let nodeId: String
         let actionKey: String
@@ -964,7 +1230,7 @@ public final class MountedGraphExplorer {
         let foldedSiblingCount: Int
     }
 
-    private struct UnverifiedControlNotice {
+    struct UnverifiedControlNotice: Codable {
         let kind: String
         let label: String
         let reason: String
@@ -978,50 +1244,57 @@ public final class MountedGraphExplorer {
         steps: [ReplayStep],
         exercisedGlobalMenuTitles: Set<String>,
         harvestInteractions: Bool = true,
+        forExport: Bool = false,
+        source: (screen: SourceScreen, ignoringNumbers: Bool)? = nil,
+        wrapRoot: (AnyView) -> AnyView = { $0 },
         in window: UIWindow
-    ) -> (
-        snapshot: ResolvedScreenSnapshot,
-        candidates: [CandidateInteraction],
-        unverifiedControls: [UnverifiedControlNotice],
-        lastTappedButtonSite: String,
-        lastStepBranchSignature: String
-    ) {
+    ) -> ReplayResult {
         if window.rootViewController?.presentedViewController != nil {
             window.rootViewController?.dismiss(animated: false)
         }
         window.rootViewController = nil
         InvisibleCatalystHost.setApplicationSupportSeedFiles(scenario.applicationSupportSeedFiles)
         stebeClearFrameProbes()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.006))
+        HeadlessSettler.settle(quiet: 0.004, cap: 0.02)
+        // The previous app may still have rendered while it went away.
+        stebeClearFrameProbes()
 
         let session = scenario.makeSession()
-        let hosting = UIHostingController(rootView: session.rootView)
-        hosting.view.frame = window.bounds
-        hosting.view.backgroundColor = .clear
-        window.rootViewController = hosting
+        let root: UIViewController
+        if let makeRootViewController = session.rootViewController {
+            root = makeRootViewController()
+        } else {
+            root = UIHostingController(rootView: wrapRoot(session.rootView))
+            root.view.backgroundColor = .clear
+        }
+        root.view.frame = window.bounds
+        window.rootViewController = root
         window.makeKeyAndVisible()
-        Self.settleInitialAsyncMount(in: window, forExport: false)
+        Self.settleInitialAsyncMount(in: window, forExport: forExport)
+        var identity = UIKitStateIdentity()
+        identity.observe(Self.resolveForegroundVC(in: window), digest: { self.uikitContentDigest(of: $0, in: window) })
 
         var viewsByLayerKey: [String: [String]] = [:]
         var branchesByLayerKey: [String: [String]] = [:]
         var branchesOnLastStep = Self.readStringArrayProbe(stebeCopyActiveBranchesJson)
         var viewsOnLastStep = Self.readStringArrayProbe(stebeCopyActiveViewsJson)
+        rootViewName = viewsOnLastStep.first(where: { astViewsByName[$0] != nil }) ?? ""
         var lastTappedSite = ""
         var rawLastStepBranches = branchesOnLastStep
+        var executedBranches = Set(branchesOnLastStep)
         if let fgInfo = Self.resolveForegroundLayer(in: window) {
             viewsByLayerKey[fgInfo.layerKey] = viewsOnLastStep
             branchesByLayerKey[fgInfo.layerKey] = branchesOnLastStep
         }
 
-        for (idx, step) in steps.enumerated() {
-            stebeClearFrameProbes()
-            Self.executeSingleStep(step, in: window)
-            let isLast = (idx == steps.count - 1)
-            Self.settleWindowLayout(window, duration: isLast ? 0.055 : 0.035)
+        /// Reads what the app shows and which probes ran since the last step.
+        func observe(isRepeat: Bool = false) {
+            identity.observe(Self.resolveForegroundVC(in: window), isRepeat: isRepeat, digest: { self.uikitContentDigest(of: $0, in: window) })
             let stepViews = Self.readStringArrayProbe(stebeCopyActiveViewsJson)
             let stepBranches = Self.readStringArrayProbe(stebeCopyActiveBranchesJson)
             lastTappedSite = Self.readLastTappedButtonSiteProbe()
             rawLastStepBranches = stepBranches
+            executedBranches.formUnion(stepBranches)
             if let fgInfo = Self.resolveForegroundLayer(in: window) {
                 // Prune any cached view/branch traces from deeper sheets or pushed screens that were just dismissed/popped!
                 for k in Array(viewsByLayerKey.keys) {
@@ -1062,19 +1335,66 @@ public final class MountedGraphExplorer {
             }
         }
 
+        func currentSnapshot() -> ResolvedScreenSnapshot {
+            resolveCurrentSnapshot(
+                scenarioId: scenario.scenarioIdentifier,
+                session: session,
+                viewsByLayerKey: viewsByLayerKey,
+                branchesByLayerKey: branchesByLayerKey,
+                latestStepViews: viewsOnLastStep,
+                latestStepBranches: branchesOnLastStep,
+                uikitStateSuffix: identity.suffix,
+                in: window
+            )
+        }
+
+        var divergence = ""
+        for (idx, step) in steps.enumerated() {
+            let isLast = (idx == steps.count - 1)
+            // Reading accessibility elements makes SwiftUI build them, which changes how it updates afterwards.
+            // So this happens before every step, also in renders, to reach the same states.
+            var current = Self.currentScreen(in: window)
+            if isLast, let source {
+                func isAtSource() -> Bool {
+                    source.ignoringNumbers ? current?.looseDigest == source.screen.looseDigest : current?.digest == source.screen.digest
+                }
+                if !isAtSource() {
+                    // The expected screen was recorded after a longer wait than intermediate steps get.
+                    Self.settleWindowLayout(window, quiet: 0.03, cap: 0.3)
+                    observe(isRepeat: true)
+                    current = Self.currentScreen(in: window)
+                    if !isAtSource() { divergence = "the app did not return to \(source.screen.name) first" }
+                }
+            }
+            stebeClearFrameProbes()
+            free(stebeTakeSystemScreen())
+            _ = Self.takeOpenedMenu()
+            if !Self.executeSingleStep(step, in: window), divergence.isEmpty {
+                divergence = "step \(idx + 1) of \(steps.count) (\(step.label)) was not possible"
+            }
+            if isLast {
+                Self.settleWindowLayout(window, quiet: forExport ? 0.06 : 0.03, cap: forExport ? 0.6 : 0.2)
+                Self.settleUntilStable(window)
+            } else {
+                Self.settleWindowLayout(window, quiet: 0.012, cap: 0.12)
+            }
+            observe()
+        }
+
+        let systemScreenName = stebeTakeSystemScreen()
+        defer { free(systemScreenName) }
+        let systemScreen = systemScreenName.map { String(cString: $0) } ?? ""
+        let openedMenu = Self.extractInvocableMenuLeaves(from: Self.takeOpenedMenu()).map {
+            $0.attributes.isDisjoint(with: [.disabled, .hidden]) && $0.state != .on ? $0.title.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        }
         let registeredActions = Self.readRegisteredActionsProbe()
-        let snap = resolveCurrentSnapshot(
-            scenarioId: scenario.scenarioIdentifier,
-            session: session,
-            viewsByLayerKey: viewsByLayerKey,
-            branchesByLayerKey: branchesByLayerKey,
-            latestStepViews: viewsOnLastStep,
-            latestStepBranches: branchesOnLastStep,
-            in: window
-        )
+        let snap = currentSnapshot()
         let rawStepBranchSig = Array(Set(rawLastStepBranches)).sorted().joined(separator: "|")
         guard harvestInteractions else {
-            return (snap, [], [], lastTappedSite, rawStepBranchSig)
+            return ReplayResult(
+                snapshot: snap, candidates: [], unverified: [], lastTappedButtonSite: lastTappedSite,
+                lastStepBranchSignature: rawStepBranchSig, executedBranches: executedBranches.sorted(), divergence: divergence, systemScreen: systemScreen, openedMenu: openedMenu
+            )
         }
         let harvested = harvestForegroundInteractions(
             snapshot: snap,
@@ -1082,7 +1402,12 @@ public final class MountedGraphExplorer {
             exercisedGlobalMenuTitles: exercisedGlobalMenuTitles,
             in: window
         )
-        return (snap, harvested.candidates, harvested.unverified, lastTappedSite, rawStepBranchSig)
+        executedBranches.formUnion(Self.readStringArrayProbe(stebeCopyActiveBranchesJson))
+        return ReplayResult(
+            snapshot: snap, candidates: harvested.candidates, unverified: harvested.unverified,
+            lastTappedButtonSite: lastTappedSite, lastStepBranchSignature: rawStepBranchSig,
+            executedBranches: executedBranches.sorted(), divergence: divergence, systemScreen: systemScreen, openedMenu: openedMenu
+        )
     }
 
     private static func resolveForegroundLayer(in window: UIWindow) -> (vc: UIViewController, sheetDepth: Int, navDepth: Int, tabIndex: Int, layerKey: String)? {
@@ -1121,12 +1446,12 @@ public final class MountedGraphExplorer {
         resolveForegroundLayer(in: window)?.vc
     }
 
-    private static func settleWindowLayout(_ window: UIWindow, duration: TimeInterval) {
+    static func settleWindowLayout(_ window: UIWindow, quiet: TimeInterval, cap: TimeInterval) {
         window.setNeedsLayout()
         window.layoutIfNeeded()
         window.rootViewController?.view.setNeedsLayout()
         window.rootViewController?.view.layoutIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: duration))
+        HeadlessSettler.settle(window, quiet: quiet, cap: cap)
         window.layoutIfNeeded()
         var vc = window.rootViewController
         while let presented = vc?.presentedViewController {
@@ -1144,6 +1469,7 @@ public final class MountedGraphExplorer {
         branchesByLayerKey: [String: [String]],
         latestStepViews: [String],
         latestStepBranches: [String],
+        uikitStateSuffix: String,
         in window: UIWindow
     ) -> ResolvedScreenSnapshot {
         guard let rootVC = window.rootViewController else {
@@ -1152,7 +1478,7 @@ public final class MountedGraphExplorer {
                 screenSiteId: "root", swiftTypeName: "RootView", displayTitle: "App",
                 presentationKind: "root_screen", callerScreenSiteId: "", stateId: "default",
                 stateTitle: "Default", modelStateSummary: "", fullForegroundDigest: "",
-                sheetDepth: 0, navDepth: 1, tabIndex: -1
+                sheetDepth: 0, navDepth: 1, tabIndex: -1, isUIKit: false
             )
         }
 
@@ -1248,8 +1574,7 @@ public final class MountedGraphExplorer {
         }
 
         let fgView = foregroundVC.view ?? window
-        let visibleElements = Self.collectAccessibilityNodes(in: fgView, window: window)
-            .filter { $0.identifier != "memory" }
+        let visibleElements = Self.visibleElements(of: foregroundVC, in: window)
         let visibleTexts = visibleElements.map(\.label).filter { !$0.isEmpty }
         let fgTextRuns = ExplorerCoreTextReader.captureForegroundRuns(in: fgView, window: window)
 
@@ -1291,12 +1616,10 @@ public final class MountedGraphExplorer {
         // Foreground control trait skeleton: captures selection (`isSelected`) and enablement (`isEnabled`) changes
         // (e.g. selecting an answer choice enabling "Check", or switching a custom pill filter like "Browse" / "Saved")
         // without exploding on pure numeric count increments!
-        let tabBarFrame: CGRect? = (tabVC != nil && sheetDepth == 0)
-            ? tabVC!.tabBar.convert(tabVC!.tabBar.bounds, to: window)
-            : nil
+        let tabBarFrame = sheetDepth == 0 ? tabVC.map { $0.tabBar.convert($0.tabBar.bounds, to: window) } : nil
         let fgButtons = visibleElements.filter { node in
             guard node.isButton else { return false }
-            if let tbf = tabBarFrame, tbf.intersects(node.frame) && node.frame.midY >= tbf.minY - 2 {
+            if let tbf = tabBarFrame, tbf.insetBy(dx: 0, dy: -2).contains(CGPoint(x: node.frame.midX, y: node.frame.midY)) {
                 return false
             }
             return true
@@ -1312,10 +1635,20 @@ public final class MountedGraphExplorer {
             .map { Self.resolveTypographicLabel(for: $0, in: fgTextRuns) }
             .filter { !$0.isEmpty }
 
+        // Only text that is drawn again gets captured, and for text fields that varies between identical screens.
+        // Match by content: text drawn into a layer's own backing store has no usable position.
+        let textInputContents = Set(
+            (Self.findViews(ofType: UITextField.self, in: fgView).flatMap { [$0.placeholder, $0.attributedPlaceholder?.string, $0.text] }
+                + Self.findViews(ofType: UITextView.self, in: fgView).map(\.text))
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        let headlineRuns = fgTextRuns.filter { !textInputContents.contains($0.text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
         // Primary foreground subject heading (from CoreText largest-font heading or top non-button accessibility heading)
         let primaryHeadline = Self.extractPrimaryScreenSubject(
             elements: visibleElements,
-            runs: fgTextRuns,
+            runs: foregroundVC is UIAlertController ? [] : headlineRuns,
             screenDisplayTitle: displayTitle
         )
 
@@ -1379,16 +1712,14 @@ public final class MountedGraphExplorer {
 
             // Disambiguate states with different AST branch vectors or enabled/selected control skeletons
             let subjectForHash = useHeadlineInState ? primaryHeadline : ""
-            let structuralHash = Self.shortHexHash("\(scenarioId)|\(branchHash)|\(traitHash)|\(subjectForHash)", length: 5)
+            let structuralHash = Self.shortHexHash("\(scenarioId)|\(branchHash)|\(traitHash)|\(subjectForHash)\(uikitStateSuffix)", length: 5)
             let baseSlug = slugParts.isEmpty ? "state" : slugParts.joined(separator: "-")
             let finalId = "\(baseSlug)-\(structuralHash)"
             let finalTitle = titleParts.isEmpty ? displayTitle : titleParts.joined(separator: " · ")
             return (finalId, finalTitle)
         }()
 
-        let fullDigest = visibleElements.map {
-            "\($0.identifier)|\($0.label)|\($0.value)|b=\($0.isButton ? 1 : 0)|e=\($0.isEnabled ? 1 : 0)|s=\($0.isSelected ? 1 : 0)"
-        }.joined(separator: "\n")
+        let fullDigest = Self.foregroundDigest(visibleElements)
 
         let modelSummary = session.modelStateSummary?() ?? ""
 
@@ -1408,8 +1739,57 @@ public final class MountedGraphExplorer {
             fullForegroundDigest: fullDigest,
             sheetDepth: sheetDepth,
             navDepth: navDepth,
-            tabIndex: tabIndex
+            tabIndex: tabIndex,
+            isUIKit: hint == nil && Self.appDefinedViewControllerName(foregroundVC) != nil
         )
+    }
+
+    private static func visibleElements(of viewController: UIViewController, in window: UIWindow) -> [AxNodeInfo] {
+        if let alert = viewController as? UIAlertController {
+            // A hidden alert does not always have accessibility elements, but its text is what tells alerts apart.
+            let texts = [alert.title, alert.message].map { ($0, false) } + alert.actions.map { ($0.title, true) }
+            return texts.compactMap { text, isAction in
+                guard let text, !text.isEmpty else { return nil }
+                return AxNodeInfo(
+                    object: alert, containerKey: isAction ? "action" : "text", label: text, value: "", identifier: "",
+                    frame: window.bounds, isButton: isAction, isHeader: !isAction, isEnabled: true, isSelected: false
+                )
+            }
+        }
+        return collectAccessibilityNodes(in: viewController.view ?? window, window: window).filter { $0.identifier != "memory" }
+    }
+
+    /// Apps often change the screen a moment after the tap, from a task or a database observer, and the run loop is
+    /// idle until then. Waits until two looks agree. No elements at all usually means that something is still loading.
+    private static func settleUntilStable(_ window: UIWindow) {
+        var previous = currentScreen(in: window)
+        for _ in 0 ..< 6 {
+            settleWindowLayout(window, quiet: 0.04, cap: 0.2)
+            let current = currentScreen(in: window)
+            if let current, current.digest == previous?.digest, !current.isEmpty { return }
+            previous = current
+        }
+    }
+
+    private static func currentScreen(in window: UIWindow) -> SourceScreen? {
+        guard let layer = resolveForegroundLayer(in: window) else { return nil }
+        return SourceScreen(
+            name: "", elements: foregroundDigest(visibleElements(of: layer.vc, in: window)),
+            sheetDepth: layer.sheetDepth, navDepth: layer.navDepth, tabIndex: layer.tabIndex
+        )
+    }
+
+    private static func foregroundDigest(_ elements: [AxNodeInfo]) -> String {
+        elements.map {
+            "\($0.identifier)|\($0.label)|\($0.value)|b=\($0.isButton ? 1 : 0)|e=\($0.isEnabled ? 1 : 0)|s=\($0.isSelected ? 1 : 0)"
+        }.joined(separator: "\n")
+    }
+
+    /// A small view that some popover shows also counts as a screen in the source report. Seen outside a
+    /// presentation, it is only a part of the screen.
+    private func isBaseScreen(_ name: String) -> Bool {
+        guard astScreenNames.contains(name) else { return false }
+        return astViewsByName[name]?.hasNavigationTitle == true || name.lowercased().hasSuffix("screen")
     }
 
     private func inferSwiftViewTypeName(
@@ -1421,6 +1801,11 @@ public final class MountedGraphExplorer {
         callerSwiftType: String,
         visibleTexts: [String]
     ) -> String {
+        // 0. A UIKit view controller defined by the app: its class is the screen.
+        if let name = Self.appDefinedViewControllerName(vc) {
+            return name
+        }
+
         // 1. Exact compile-time `_StebeProbe.view("<Name>")` execution trace!
         // For modal sheets & pushed screens (or root ZStack screen switches like HomeScreen -> PracticeScreen -> RoundSummaryScreen),
         // the deepest executed `astScreenNames` struct on this view controller IS the active screen type!
@@ -1451,8 +1836,11 @@ public final class MountedGraphExplorer {
         }
 
         // 4. Root non-tab container (e.g. a root ZStack switching onboarding, active session, and summary screens)
-        if sheetDepth == 0, let probedScreen = probedViews.last(where: { astScreenNames.contains($0) }) {
+        if sheetDepth == 0, let probedScreen = probedViews.last(where: isBaseScreen) {
             return probedScreen
+        }
+        if sheetDepth == 0, navDepth <= 1, !rootViewName.isEmpty {
+            return rootViewName
         }
 
         // 5. Fallback AST literal overlap when uninstrumented
@@ -1502,6 +1890,15 @@ public final class MountedGraphExplorer {
         let navContainer = snapshot.sheetDepth > 0 ? topVC : (tabVC?.selectedViewController ?? rootVC)
         let navVC = Self.findChildVC(ofType: UINavigationController.self, in: navContainer)
 
+        // Bar buttons live in the navigation bar, outside the top view controller's own view.
+        let controlRoot: UIView = navVC?.view ?? fgView
+
+        if let alert = topVC as? UIAlertController {
+            return (alertCandidates(alert, in: window), [])
+        }
+        let isUIKitScreen = Self.appDefinedViewControllerName(fgVC) != nil
+        let cellFrames = isUIKitScreen ? Self.selectableCellFrames(in: fgView, window: window) : []
+
         let fgTextRuns = ExplorerCoreTextReader.captureForegroundRuns(in: fgView, window: window)
 
         var candidates: [CandidateInteraction] = []
@@ -1524,10 +1921,15 @@ public final class MountedGraphExplorer {
             }
         }
 
+        var backButtonFrame: CGRect?
+
         // 2. Native UINavigationController `< Back` bar button on pushed screens
         if snapshot.navDepth > 1, let nav = navVC, !nav.isNavigationBarHidden {
             let barFrame = nav.navigationBar.convert(nav.navigationBar.bounds, to: window)
             let backRect = CGRect(x: barFrame.minX + 8, y: barFrame.minY, width: 84, height: max(44, barFrame.height))
+            if nav.topViewController?.navigationItem.leftBarButtonItems?.isEmpty ?? true {
+                backButtonFrame = backRect
+            }
             candidates.append(
                 CandidateInteraction(
                     step: .popNavigationBack,
@@ -1690,10 +2092,13 @@ public final class MountedGraphExplorer {
 
         // 6. Accessibility Buttons & Cards (at scroll=0 AND after bottom scroll if scrollable)
         func harvestAxPass(scrolledToBottom: Bool, passRuns: [ExplorerTextRun]) {
-            let axNodes = Self.collectAccessibilityNodes(in: fgView, window: window)
+            let axNodes = Self.collectAccessibilityNodes(in: controlRoot, window: window)
             let segFrames = segmentedControls.map { $0.convert($0.bounds, to: window) }
-            let tabBarFrame: CGRect? = (tabVC != nil && snapshot.sheetDepth == 0)
-                ? tabVC!.tabBar.convert(tabVC!.tabBar.bounds, to: window)
+            // Step 4 already drives these directly. SwiftUI toggles are left alone: their row is the button.
+            let drivenControls: [UIView] = isUIKitScreen ? switches + steppers : []
+            let drivenFrames = drivenControls.map { $0.convert($0.bounds, to: window) }
+            let tabBarFrame = snapshot.sheetDepth == 0
+                ? tabVC.map { $0.tabBar.convert($0.tabBar.bounds, to: window) }
                 : nil
 
             var ordinalCounter: [String: Int] = [:]
@@ -1703,13 +2108,17 @@ public final class MountedGraphExplorer {
                 guard node.isButton && node.isEnabled && !node.isSelected else { continue }
                 let f = node.frame
                 guard f.width >= 10, f.height >= 10 else { continue }
-                if let tbf = tabBarFrame, tbf.intersects(f) && f.midY >= tbf.minY - 2 { continue }
+                if let tbf = tabBarFrame, tbf.insetBy(dx: 0, dy: -2).contains(CGPoint(x: f.midX, y: f.midY)) { continue }
                 if segFrames.contains(where: { $0.insetBy(dx: -2, dy: -2).contains(CGPoint(x: f.midX, y: f.midY)) }) { continue }
+                if drivenFrames.contains(where: { $0.insetBy(dx: -2, dy: -2).contains(f) }) { continue }
                 if menuFrames.contains(where: { $0.insetBy(dx: -4, dy: -4).contains(CGPoint(x: f.midX, y: f.midY)) }) { continue }
 
                 let mid = CGPoint(x: f.midX, y: f.midY)
+                if let backButtonFrame, backButtonFrame.contains(mid) { continue }
+                // `cellCandidates` selects whole cells. Buttons inside a cell are still handled here.
+                if cellFrames.contains(where: { $0.contains(mid) && f.width >= $0.width * 0.9 && f.height >= $0.height * 0.8 }) { continue }
                 guard window.bounds.contains(mid) else { continue }
-                if let hitView = window.hitTest(mid, with: nil), !hitView.isDescendant(of: fgView) {
+                if let hitView = window.hitTest(mid, with: nil), !hitView.isDescendant(of: controlRoot) {
                     continue
                 }
 
@@ -1730,7 +2139,7 @@ public final class MountedGraphExplorer {
 
             for item in validButtons {
                 let f = item.node.frame
-                let groupKey: String
+                var groupKey: String
                 if f.width >= window.bounds.width * 0.60 && f.height <= 130 {
                     // Full-width list rows in the same container column (2-line vs 3-line rows) share one structural group!
                     let xCol = Int((f.minX / 16.0).rounded()) * 16
@@ -1740,6 +2149,7 @@ public final class MountedGraphExplorer {
                     let hQuant = Int((f.height / 14.0).rounded()) * 14
                     groupKey = "\(item.node.containerKey)|\(item.node.identifier)|\(wQuant)x\(hQuant)"
                 }
+                if isUIKitScreen, let handler = Self.handlerSignature(of: item.node.object) { groupKey += "|\(handler)" }
                 if groups[groupKey] == nil {
                     groupOrder.append(groupKey)
                     groups[groupKey] = SiblingGroup(items: [])
@@ -1763,7 +2173,11 @@ public final class MountedGraphExplorer {
 
                 let chosenItems: [(node: AxNodeInfo, ordinal: Int, cleanLabel: String)]
                 let foldedCount: Int
-                if shouldFoldToOne {
+                if shouldFoldToOne, isUIKitScreen, gKey.hasSuffix(Self.closureHandler) {
+                    // Closures cannot be told apart, so buttons that merely look alike are not folded to one.
+                    chosenItems = Array(group.items.prefix(8))
+                    foldedCount = group.items.count - chosenItems.count
+                } else if shouldFoldToOne {
                     chosenItems = [group.items[0]]
                     foldedCount = max(0, group.items.count - 1)
                 } else {
@@ -1803,12 +2217,19 @@ public final class MountedGraphExplorer {
             let maxOffsetY = scrollView.contentSize.height + scrollView.adjustedContentInset.bottom - scrollView.bounds.height
             if maxOffsetY > savedOffset.y + 36 {
                 scrollView.setContentOffset(CGPoint(x: savedOffset.x, y: maxOffsetY), animated: false)
-                Self.settleWindowLayout(window, duration: 0.03)
+                Self.settleWindowLayout(window, quiet: 0.012, cap: 0.09)
                 let bottomRuns = ExplorerCoreTextReader.captureForegroundRuns(in: fgView, window: window)
                 harvestAxPass(scrolledToBottom: true, passRuns: bottomRuns)
                 scrollView.setContentOffset(savedOffset, animated: false)
-                Self.settleWindowLayout(window, duration: 0.02)
+                Self.settleWindowLayout(window, quiet: 0.012, cap: 0.06)
             }
+        }
+
+        if isUIKitScreen {
+            let cells = cellCandidates(in: fgView, window: window)
+            let gestures = gestureCandidates(in: fgView, window: window, covered: candidates.map(\.frame) + cellFrames)
+            candidates.append(contentsOf: cells + gestures.candidates)
+            unverified.append(contentsOf: gestures.unverified)
         }
 
         // 7. Compile-time instrumented `.contextMenu` actions (e.g. "Buy something else" -> `BuySomethingElseSheet`)
@@ -1836,11 +2257,14 @@ public final class MountedGraphExplorer {
 
         // 8. Root UITabBarController tab switches (when no modal sheet is up)
         if snapshot.sheetDepth == 0, let tab = tabVC, let items = tab.tabBar.items, items.count > 1 {
-            let tabBarRect = tab.tabBar.convert(tab.tabBar.bounds, to: window)
+            let bar = tab.tabBar
+            let tabBarRect = bar.convert(bar.bounds, to: window)
+            let tabNodes = Self.collectAccessibilityNodes(in: bar, window: window)
             let itemW = tabBarRect.width / CGFloat(items.count)
             for idx in 0..<items.count where idx != tab.selectedIndex {
                 let title = (items[idx].title ?? "Tab \(idx + 1)").trimmingCharacters(in: .whitespacesAndNewlines)
-                let rect = CGRect(x: tabBarRect.minX + CGFloat(idx) * itemW, y: tabBarRect.minY, width: itemW, height: tabBarRect.height)
+                let rect = tabNodes.first { !title.isEmpty && $0.label.caseInsensitiveCompare(title) == .orderedSame }?.frame
+                    ?? CGRect(x: tabBarRect.minX + CGFloat(idx) * itemW, y: tabBarRect.minY, width: itemW, height: tabBarRect.height)
                 let key = "selectTab.\(idx).\(title)"
                 if seenActionKeys.insert(key).inserted {
                     candidates.append(
@@ -1865,60 +2289,72 @@ public final class MountedGraphExplorer {
 
     // MARK: - Executing Semantic `ReplayStep`s
 
-    private static func executeSingleStep(_ step: ReplayStep, in window: UIWindow) {
-        guard let fgVC = resolveForegroundVC(in: window), let fgView = fgVC.view else { return }
-        let rootVC = window.rootViewController!
+    /// Returns false when the control does not exist in the current UI.
+    private static func executeSingleStep(_ step: ReplayStep, in window: UIWindow) -> Bool {
+        guard let fgVC = resolveForegroundVC(in: window), let fgView = fgVC.view, let rootVC = window.rootViewController else { return false }
         let tabVC = findChildVC(ofType: UITabBarController.self, in: rootVC)
         var topVC = rootVC
         while let p = topVC.presentedViewController { topVC = p }
         let navContainer = (topVC !== rootVC) ? topVC : (tabVC?.selectedViewController ?? rootVC)
         let navVC = findChildVC(ofType: UINavigationController.self, in: navContainer)
 
+        let controlRoot: UIView = navVC?.view ?? fgView
+
         switch step {
+        case let .invokeAlertAction(index, title):
+            guard let alert = topVC as? UIAlertController else { return false }
+            return invokeAlertAction(alert, index: index, title: title)
+
+        case let .selectCell(listIndex, section, item, _):
+            return selectCell(listIndex: listIndex, section: section, item: item, in: fgView, window: window)
+
         case let .selectTab(index, title):
-            guard let tab = tabVC else { return }
+            guard let tab = tabVC else { return false }
             let tabNodes = collectAccessibilityNodes(in: tab.tabBar, window: window).filter { $0.isButton }
             if let matched = tabNodes.first(where: { $0.label.caseInsensitiveCompare(title) == .orderedSame }) ?? (index < tabNodes.count ? tabNodes[index] : nil) {
                 if !matched.object.accessibilityActivate() {
                     tapWindowPoint(CGPoint(x: matched.frame.midX, y: matched.frame.midY), in: window)
                 }
-            } else if index >= 0 && index < (tab.viewControllers?.count ?? 0) {
-                tab.selectedIndex = index
-                if let vc = tab.viewControllers?[index] {
-                    tab.delegate?.tabBarController?(tab, didSelect: vc)
-                }
+                return true
             }
+            guard index >= 0, let controllers = tab.viewControllers, index < controllers.count else { return false }
+            tab.selectedIndex = index
+            tab.delegate?.tabBarController?(tab, didSelect: controllers[index])
+            return true
 
         case let .selectSegment(controlIndex, segmentIndex, _):
             let segs = findViews(ofType: UISegmentedControl.self, in: fgView)
                 .filter { !$0.isHidden && $0.alpha > 0.01 && $0.isEnabled }
-            guard controlIndex < segs.count else { return }
+            guard controlIndex < segs.count else { return false }
             let seg = segs[controlIndex]
-            guard segmentIndex >= 0 && segmentIndex < seg.numberOfSegments else { return }
+            guard segmentIndex >= 0 && segmentIndex < seg.numberOfSegments else { return false }
             seg.selectedSegmentIndex = segmentIndex
             seg.sendActions(for: .valueChanged)
+            return true
 
         case .popNavigationBack:
-            if let nav = navVC, nav.viewControllers.count > 1 {
-                let barButtons = collectAccessibilityNodes(in: nav.navigationBar, window: window).filter { $0.isButton }
-                if let backBtn = barButtons.first, backBtn.object.accessibilityActivate() {
-                    return
-                }
-                _ = nav.popViewController(animated: false)
+            guard let nav = navVC, nav.viewControllers.count > 1 else { return false }
+            let barButtons = collectAccessibilityNodes(in: nav.navigationBar, window: window).filter { $0.isButton }
+            if let backBtn = barButtons.first, backBtn.object.accessibilityActivate() {
+                return true
             }
+            _ = nav.popViewController(animated: false)
+            return true
 
         case let .toggleSwitch(controlIndex, _):
             let switches = findViews(ofType: UISwitch.self, in: fgView).filter { !$0.isHidden && $0.isEnabled }
-            guard controlIndex < switches.count else { return }
+            guard controlIndex < switches.count else { return false }
             switches[controlIndex].setOn(!switches[controlIndex].isOn, animated: false)
             switches[controlIndex].sendActions(for: .valueChanged)
+            return true
 
         case let .stepValue(controlIndex, increment, _):
             let steppers = findViews(ofType: UIStepper.self, in: fgView).filter { !$0.isHidden && $0.isEnabled }
-            guard controlIndex < steppers.count else { return }
+            guard controlIndex < steppers.count else { return false }
             let st = steppers[controlIndex]
             st.value = increment ? min(st.maximumValue, st.value + st.stepValue) : max(st.minimumValue, st.value - st.stepValue)
             st.sendActions(for: .valueChanged)
+            return true
 
         case let .invokeMenuAction(buttonLabel, actionIndex, actionTitle):
             let buttons = findViews(ofType: UIButton.self, in: fgView)
@@ -1931,12 +2367,13 @@ public final class MountedGraphExplorer {
                 let leaves = extractInvocableMenuLeaves(from: btn.menu)
                 if let exact = leaves.first(where: { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == actionTitle }) {
                     exact.performWithSender(btn, target: nil)
-                    return
+                    return true
                 } else if actionIndex < leaves.count {
                     leaves[actionIndex].performWithSender(btn, target: nil)
-                    return
+                    return true
                 }
             }
+            return false
 
         case let .invokeMenuProbeItem(menuSite, actionTitle, ordinal):
             let items = collectMenuProbeItems(in: fgView, fallbackMenuRect: .zero, window: window)
@@ -1944,58 +2381,137 @@ public final class MountedGraphExplorer {
             let exact = items.filter { $0.title == actionTitle }
             let target = (ordinal < exact.count ? exact[ordinal] : exact.first)
                 ?? (ordinal < items.count ? items[ordinal] : nil)
-            if let target {
-                _ = target.object.accessibilityActivate()
-            }
+            guard let target else { return false }
+            _ = target.object.accessibilityActivate()
+            return true
 
         case let .invokeProbeContextAction(callSiteId, ordinal, _):
             let actions = readRegisteredActionsProbe().filter { $0.callSiteId == callSiteId }
-            let chosen = ordinal < actions.count ? actions[ordinal] : actions.first
-            if let chosen {
-                _ = stebeInvokeRegisteredAction(Int32(chosen.index))
+            guard let chosen = ordinal < actions.count ? actions[ordinal] : actions.first else { return false }
+            return stebeInvokeRegisteredAction(Int32(chosen.index))
+
+        case let .openMenuAndSelect(identifier, label, ordinal, scrollToBottomFirst, itemIndex, itemTitle):
+            let opener = ReplayStep.activateAccessibilityElement(
+                identifier: identifier, label: label, ordinal: ordinal, scrollToBottomFirst: scrollToBottomFirst
+            )
+            guard executeSingleStep(opener, in: window) else { return false }
+            settleWindowLayout(window, quiet: 0.03, cap: 0.2)
+            let items = extractInvocableMenuLeaves(from: takeOpenedMenu())
+            func hasTitle(_ index: Int) -> Bool {
+                items.indices.contains(index) && items[index].title.trimmingCharacters(in: .whitespacesAndNewlines) == itemTitle
             }
+            guard let index = hasTitle(itemIndex) ? itemIndex : items.indices.first(where: hasTitle) else { return false }
+            items[index].performWithSender(nil, target: nil)
+            return true
 
         case let .activateAccessibilityElement(identifier, label, ordinal, scrollToBottomFirst):
-            if scrollToBottomFirst, let sv = findPrimaryVerticalScrollView(in: fgView) {
-                let maxY = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height
-                if maxY > 0 {
-                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: maxY), animated: false)
-                    settleWindowLayout(window, duration: 0.025)
-                }
-            }
-            let nodes = collectAccessibilityNodes(in: fgView, window: window).filter { $0.isButton && $0.isEnabled }
-            let exactMatches = nodes.filter { $0.identifier == identifier && $0.label == label }
-            let targetNode: AxNodeInfo? = {
+            if scrollToBottomFirst { scrollToBottom(fgView, in: window) }
+            func target() -> AxNodeInfo? {
+                let nodes = collectAccessibilityNodes(in: controlRoot, window: window).filter { $0.isButton && $0.isEnabled }
+                let exactMatches = nodes.filter { $0.identifier == identifier && $0.label == label }
                 if ordinal < exactMatches.count { return exactMatches[ordinal] }
                 if let firstExact = exactMatches.first { return firstExact }
                 if !label.isEmpty, let byLabel = nodes.first(where: { $0.label == label }) { return byLabel }
                 if !identifier.isEmpty, let byId = nodes.first(where: { $0.identifier == identifier }) { return byId }
                 return nil
-            }()
-            guard let chosen = targetNode else { return }
-            if let btn = chosen.object as? UIButton, btn.showsMenuAsPrimaryAction {
-                return
             }
-            if !chosen.object.accessibilityActivate() {
-                tapWindowPoint(CGPoint(x: chosen.frame.midX, y: chosen.frame.midY), in: window)
-            }
-
-        case let .tapNormalizedForegroundPoint(nx, ny, _, scrollToBottomFirst):
-            if scrollToBottomFirst, let sv = findPrimaryVerticalScrollView(in: fgView) {
-                let maxY = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height
-                if maxY > 0 {
-                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: maxY), animated: false)
-                    settleWindowLayout(window, duration: 0.025)
+            return withScrolling(fgView, in: window, find: target) { chosen in
+                if let menu = primaryMenu(of: chosen.object) {
+                    menuOfTappedButton = menu
+                    return
+                }
+                if !chosen.object.accessibilityActivate() {
+                    tapWindowPoint(CGPoint(x: chosen.frame.midX, y: chosen.frame.midY), in: window)
                 }
             }
-            let pt = CGPoint(x: window.bounds.width * nx, y: window.bounds.height * ny)
-            tapWindowPoint(pt, in: window)
+
+        case let .tapNormalizedForegroundPoint(nx, ny, label, scrollToBottomFirst):
+            if scrollToBottomFirst { scrollToBottom(fgView, in: window) }
+            let recorded = CGPoint(x: window.bounds.width * nx, y: window.bounds.height * ny)
+            if appDefinedViewControllerName(fgVC) == nil || isTapTarget(at: recorded, named: label, in: window) {
+                tapWindowPoint(recorded, in: window)
+                return true
+            }
+            // Another device or text size moves the view, so look for it by name.
+            return withScrolling(fgView, in: window, find: { tapTarget(named: label, near: recorded, in: fgView, window: window) }) {
+                tapWindowPoint($0, in: window)
+            }
         }
+    }
+
+    private static var menuOfTappedButton: UIMenu?
+
+    /// The menu that the app opened since the last call.
+    private static func takeOpenedMenu() -> UIMenu? {
+        defer { menuOfTappedButton = nil }
+        return stebeTakeOpenedMenu() ?? menuOfTappedButton
+    }
+
+    private static func scrollToBottom(_ root: UIView, in window: UIWindow) {
+        guard let sv = findPrimaryVerticalScrollView(in: root) else { return }
+        let maxY = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height
+        if maxY > 0 {
+            sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: maxY), animated: false)
+            settleWindowLayout(window, quiet: 0.012, cap: 0.075)
+        }
+    }
+
+    /// Finds a control and uses it. Large text and small phones push controls off screen, so this scrolls
+    /// through the main scroll view when needed, and scrolls back if the screen stays open.
+    private static func withScrolling<Target>(_ root: UIView, in window: UIWindow, find: () -> Target?, use: (Target) -> Void) -> Bool {
+        if let target = find() {
+            use(target)
+            return true
+        }
+        return findByScrollingDown(root, in: window, find: find, use: use) || findByScrollingSideways(root, in: window, find: find, use: use)
+    }
+
+    /// Rows of chips and cards that scroll horizontally.
+    private static func findByScrollingSideways<Target>(_ root: UIView, in window: UIWindow, find: () -> Target?, use: (Target) -> Void) -> Bool {
+        let rows = findViews(ofType: UIScrollView.self, in: root).filter {
+            $0.isScrollEnabled && $0.contentSize.width > $0.bounds.width + 1 && $0.contentSize.height <= $0.bounds.height + 1
+        }
+        for row in rows.prefix(6) {
+            let start = row.contentOffset
+            let maxX = row.contentSize.width + row.adjustedContentInset.right - row.bounds.width
+            var x = start.x
+            while x < maxX {
+                x = min(maxX, x + max(60, row.bounds.width * 0.7))
+                row.setContentOffset(CGPoint(x: x, y: start.y), animated: false)
+                settleWindowLayout(window, quiet: 0.008, cap: 0.06)
+                if let target = find() {
+                    use(target)
+                    return true
+                }
+            }
+            row.setContentOffset(start, animated: false)
+        }
+        return false
+    }
+
+    private static func findByScrollingDown<Target>(_ root: UIView, in window: UIWindow, find: () -> Target?, use: (Target) -> Void) -> Bool {
+        guard let scrollView = findPrimaryVerticalScrollView(in: root) else { return false }
+        let start = scrollView.contentOffset
+        var y = -scrollView.adjustedContentInset.top
+        for _ in 0..<20 {
+            scrollView.setContentOffset(CGPoint(x: start.x, y: y), animated: false)
+            settleWindowLayout(window, quiet: 0.008, cap: 0.06)
+            if let target = find() {
+                use(target)
+                if scrollView.window != nil { scrollView.setContentOffset(start, animated: false) }
+                return true
+            }
+            let maxY = scrollView.contentSize.height + scrollView.adjustedContentInset.bottom - scrollView.bounds.height
+            if y >= maxY { break }
+            y = min(maxY, y + max(80, scrollView.bounds.height * 0.6))
+        }
+        scrollView.setContentOffset(start, animated: false)
+        return false
     }
 
     private static func tapWindowPoint(_ pt: CGPoint, in window: UIWindow) {
         if stebeInjectTouch(window, pt, 0) {
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
+            HeadlessSettler.settle(quiet: 0.008, cap: 0.015)
             _ = stebeInjectTouch(window, pt, 3)
         }
     }
@@ -2029,7 +2545,9 @@ public final class MountedGraphExplorer {
                 let frame = (winOrigin.x != 0 || winOrigin.y != 0)
                     ? rawFrame.offsetBy(dx: -winOrigin.x, dy: -winOrigin.y)
                     : rawFrame
-                guard !frame.isEmpty, !frame.isNull, !frame.isInfinite, frame.intersects(window.bounds) else { return }
+                guard frame.minX.isFinite, frame.minY.isFinite, frame.width.isFinite, frame.height.isFinite,
+                      !frame.isEmpty, frame.intersects(window.bounds)
+                else { return }
                 let traits = obj.accessibilityTraits
                 let id = obj.responds(to: NSSelectorFromString("accessibilityIdentifier"))
                     ? ((obj.value(forKey: "accessibilityIdentifier") as? String) ?? "")
@@ -2361,7 +2879,7 @@ public final class MountedGraphExplorer {
         return String(t.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    private static func shortHexHash(_ input: String, length: Int) -> String {
+    nonisolated static func shortHexHash(_ input: String, length: Int) -> String {
         var h: UInt64 = 0xcbf29ce484222325
         for b in input.utf8 {
             h ^= UInt64(b)
@@ -2377,15 +2895,25 @@ public final class MountedGraphExplorer {
         return all.max(by: { ($0.contentSize.height - $0.bounds.height) < ($1.contentSize.height - $1.bounds.height) })
     }
 
+    /// Finds a container on the visible branch only: a covered or off-screen controller never matches.
     private static func findChildVC<T: UIViewController>(ofType type: T.Type, in vc: UIViewController) -> T? {
-        if let exact = vc as? T { return exact }
-        for child in vc.children {
-            if let found = findChildVC(ofType: type, in: child) { return found }
+        if let match = vc as? T { return match }
+        for child in visibleChildren(of: vc) {
+            if let match = findChildVC(ofType: type, in: child) { return match }
         }
         return nil
     }
 
-    private static func findViews<T: UIView>(ofType type: T.Type, in view: UIView) -> [T] {
+    private static func visibleChildren(of vc: UIViewController) -> [UIViewController] {
+        if let tab = vc as? UITabBarController { return tab.selectedViewController.map { [$0] } ?? [] }
+        if let nav = vc as? UINavigationController { return nav.topViewController.map { [$0] } ?? [] }
+        return vc.children.filter { child in
+            guard let view = child.viewIfLoaded, let window = view.window, !view.isHidden, view.alpha > 0.01 else { return false }
+            return view.convert(view.bounds, to: window).intersects(window.bounds)
+        }
+    }
+
+    static func findViews<T: UIView>(ofType type: T.Type, in view: UIView) -> [T] {
         var out: [T] = []
         func walk(_ v: UIView) {
             if v.isHidden || v.alpha < 0.01 { return }
