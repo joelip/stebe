@@ -2141,13 +2141,13 @@ enum QuartzPdfVectorAndTextExtractor {
             if let matrix = run.transformMatrix {
                 let mStr = "\(ProtoNumberFormatter.compact(matrix.a)),\(ProtoNumberFormatter.compact(matrix.b)),\(ProtoNumberFormatter.compact(matrix.c)),\(ProtoNumberFormatter.compact(matrix.d)),\(ProtoNumberFormatter.compact(matrix.tx)),\(ProtoNumberFormatter.compact(matrix.ty))"
                 textSvgParts.append(
-                    "<text x=\"0\" y=\"0\" transform=\"matrix(\(mStr))\" font-size=\"\(ProtoNumberFormatter.compact(run.fontSizePx, maxFractionDigits: 2))\" style=\"\(style)\" fill=\"\(run.fillHex)\"\(opacityAttr)\(clipAttr)>\(ProtoNumberFormatter.htmlEscape(run.text))</text>"
+                    "<text x=\"0\" y=\"0\" transform=\"matrix(\(mStr))\" font-size=\"\(ProtoNumberFormatter.compact(run.fontSizePx, maxFractionDigits: 2))\" style=\"white-space:pre;\(style)\" fill=\"\(run.fillHex)\"\(opacityAttr)\(clipAttr)>\(ProtoNumberFormatter.htmlEscape(run.text))</text>"
                 )
             } else {
                 let xs = run.glyphOriginXsPx.map { String(Int(floor($0 + 0.0001))) }.joined(separator: " ")
                 let y = Int(run.baselineYPx.rounded() + baselineSnapOffset)
                 textSvgParts.append(
-                    "<text x=\"\(xs)\" y=\"\(y)\" font-size=\"\(ProtoNumberFormatter.compact(run.fontSizePx, maxFractionDigits: 2))\" style=\"\(style)\" fill=\"\(run.fillHex)\"\(opacityAttr)\(clipAttr)>\(ProtoNumberFormatter.htmlEscape(run.text))</text>"
+                    "<text x=\"\(xs)\" y=\"\(y)\" font-size=\"\(ProtoNumberFormatter.compact(run.fontSizePx, maxFractionDigits: 2))\" style=\"white-space:pre;\(style)\" fill=\"\(run.fillHex)\"\(opacityAttr)\(clipAttr)>\(ProtoNumberFormatter.htmlEscape(run.text))</text>"
                 )
             }
         }
@@ -2651,8 +2651,21 @@ public final class LiveLayerToHtmlFragmentExporter {
 
         // Lazy full-window snapshot used only if an un-vectorizable GPU leaf (CABackdropLayer/Metal/MapKit) is hit.
         var cachedWindowSnapshot: CGImage?
+        // What is presented over the layers that are being exported. A slice must not contain it: it is exported
+        // on top of the slice, so an alert would dim that part of the screen twice.
+        var presentedAbove: [CALayer] = []
         func obtainWindowSnapshot() -> CGImage? {
             if let cachedWindowSnapshot { return cachedWindowSnapshot }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            presentedAbove.forEach { $0.isHidden = true }
+            CATransaction.commit()
+            defer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                presentedAbove.forEach { $0.isHidden = false }
+                CATransaction.commit()
+            }
             let format = UIGraphicsImageRendererFormat()
             format.scale = pixelScale
             format.opaque = false
@@ -2748,6 +2761,22 @@ public final class LiveLayerToHtmlFragmentExporter {
         }
 
         var gpuFallbackRects: [CGRect] = []
+
+        // Opaque layers painted after a slice, with the number of slices that existed at the time. They hide
+        // whatever the slice contains, for example an opaque sheet in front of a full-screen blur.
+        var opaqueRepaints: [(rect: CGRect, sliceCount: Int)] = []
+
+        /// Whether an earlier slice shows this area, and nothing opaque was painted over it since.
+        func isShownInGpuSlice(_ rect: CGRect, minimumCoverage: CGFloat) -> Bool {
+            func covers(_ other: CGRect) -> Bool {
+                let inter = other.intersection(rect)
+                guard !inter.isNull, !inter.isEmpty else { return false }
+                return (inter.width * inter.height) / max(1, rect.width * rect.height) >= minimumCoverage
+            }
+            return gpuFallbackRects.indices.contains { index in
+                covers(gpuFallbackRects[index]) && !opaqueRepaints.contains { $0.sliceCount > index && covers($0.rect) }
+            }
+        }
 
         // Pre-index all direct visual content layers (images, text drawing layers, shapes, gradients) so
         // standalone RenderBox `SwiftUI.Canvas` leaf layers (such as custom audio waveform bars) can be
@@ -2921,6 +2950,34 @@ public final class LiveLayerToHtmlFragmentExporter {
             return persistOrInlineRasterAsset(data: pngData, mime: "image/png", ext: "png")
         }
 
+        /// An `<img>` of the part of `rectPt` that is on screen, placed inside an element that has the size of `rectPt`.
+        /// Glass layers often extend past the window, for example to sample what is around a popover.
+        func windowSliceImgHtml(_ rectPt: CGRect, fallback: String, allowJpeg: Bool, maxOutputScale: CGFloat) -> String? {
+            let visible = rectPt.intersection(window.bounds)
+            guard !visible.isNull, visible.width > 0, visible.height > 0,
+                  let sliceUrl = sliceWindowSnapshotDataUrl(forWindowRectPt: visible, allowJpeg: allowJpeg, maxOutputScale: maxOutputScale)
+            else { return nil }
+            let place: String
+            if visible == rectPt {
+                place = "left:0;top:0;width:100%;height:100%"
+            } else {
+                func px(_ value: CGFloat) -> String { ProtoNumberFormatter.compact(value * pixelScale) + "px" }
+                place = "left:\(px(visible.minX - rectPt.minX));top:\(px(visible.minY - rectPt.minY));width:\(px(visible.width));height:\(px(visible.height))"
+            }
+            return "<img src=\"\(sliceUrl)\" data-stebe-fallback=\"\(fallback)\" style=\"position:absolute;\(place)\"/>"
+        }
+
+        /// The picture of a SwiftUI `Canvas`, unless other content lies inside its frame and would be in the picture too.
+        func canvasSlice(_ rectPt: CGRect) -> String? {
+            let holdsOtherContent = directVisualLayerRects.contains { other in
+                let shared = other.intersection(rectPt)
+                return !shared.isNull && other.width * other.height <= rectPt.width * rectPt.height * 1.15
+                    && shared.width * shared.height * 2 > other.width * other.height
+            }
+            if holdsOtherContent { return nil }
+            return windowSliceImgHtml(rectPt, fallback: "swiftui-canvas", allowJpeg: false, maxOutputScale: 2.0)
+        }
+
         func cgImageHasVisiblePixels(_ cgImage: CGImage) -> Bool {
             let w = min(64, max(1, cgImage.width))
             let h = min(64, max(1, cgImage.height))
@@ -2951,6 +3008,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             let format = UIGraphicsImageRendererFormat()
             format.scale = outputScale ?? min(pixelScale, 2.0)
             format.opaque = false
+            format.preferredRange = .standard
             let img = UIGraphicsImageRenderer(size: layer.bounds.size, format: format).image { ctx in
                 ctx.cgContext.translateBy(x: -layer.bounds.minX, y: -layer.bounds.minY)
                 layer.draw(in: ctx.cgContext)
@@ -3029,6 +3087,78 @@ public final class LiveLayerToHtmlFragmentExporter {
             return (pathData, clampedRadius)
         }
 
+        func svgPathData(_ path: CGPath) -> String {
+            func px(_ point: CGPoint) -> String {
+                "\(ProtoNumberFormatter.compact(point.x * pixelScale)) \(ProtoNumberFormatter.compact(point.y * pixelScale))"
+            }
+            var data = ""
+            path.applyWithBlock { element in
+                let points = element.pointee.points
+                switch element.pointee.type {
+                case .moveToPoint: data += "M\(px(points[0]))"
+                case .addLineToPoint: data += "L\(px(points[0]))"
+                case .addQuadCurveToPoint: data += "Q\(px(points[0])) \(px(points[1]))"
+                case .addCurveToPoint: data += "C\(px(points[0])) \(px(points[1])) \(px(points[2]))"
+                case .closeSubpath: data += "Z"
+                @unknown default: break
+                }
+            }
+            return data
+        }
+
+        /// The shape that SwiftUI clips a layer to, for `.mask(_:)` and `.clipShape(_:)` with a custom shape.
+        /// Nested clips become sublayers of one mask, and only what is inside all of them shows.
+        func maskClipPath(of layer: CALayer) -> String? {
+            guard let mask = layer.mask, String(describing: type(of: mask)) == "MaskLayer" else { return nil }
+            func outline(_ shape: CALayer) -> CGPath? {
+                if let shape = shape as? CAShapeLayer, let path = shape.path, !path.isEmpty {
+                    return shape.fillRule == .evenOdd ? path.normalized(using: .evenOdd) : path
+                }
+                guard shape.backgroundColor != nil, !shape.bounds.isEmpty else { return nil }
+                return UIBezierPath(roundedRect: shape.bounds, cornerRadius: shape.cornerRadius).cgPath
+            }
+            var clips: [CGPath] = []
+            if let own = outline(mask) { clips.append(own) }
+            for shape in mask.sublayers ?? [] {
+                guard let path = outline(shape), CATransform3DIsAffine(shape.transform) else { return nil }
+                var toMask = CGAffineTransform(translationX: shape.position.x, y: shape.position.y)
+                toMask = CATransform3DGetAffineTransform(shape.transform).concatenating(toMask)
+                toMask = CGAffineTransform(
+                    translationX: -shape.bounds.minX - shape.bounds.width * shape.anchorPoint.x,
+                    y: -shape.bounds.minY - shape.bounds.height * shape.anchorPoint.y
+                ).concatenating(toMask)
+                guard let moved = path.copy(using: &toMask) else { return nil }
+                clips.append(moved)
+            }
+            guard var clip = clips.first else { return nil }
+            for other in clips.dropFirst() { clip = clip.intersection(other) }
+            var toLayer = CGAffineTransform(
+                translationX: mask.frame.minX - mask.bounds.minX - layer.bounds.minX,
+                y: mask.frame.minY - mask.bounds.minY - layer.bounds.minY
+            )
+            return clip.copy(using: &toLayer).map(svgPathData)
+        }
+
+        /// Whether Quartz would draw much of the layer half transparent. Its PDFs drop the opacity of gradient colours.
+        func drawsTranslucentPixels(_ layer: CALayer) -> Bool {
+            let width = 48, height = 48
+            guard layer.bounds.width >= 1, layer.bounds.height >= 1,
+                  let context = CGContext(
+                      data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  )
+            else { return false }
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: CGFloat(width) / layer.bounds.width, y: -CGFloat(height) / layer.bounds.height)
+            context.translateBy(x: -layer.bounds.minX, y: -layer.bounds.minY)
+            UIGraphicsPushContext(context)
+            layer.draw(in: context)
+            UIGraphicsPopContext()
+            guard let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+            let translucent = (0..<(width * height)).filter { (6...249).contains(pixels[$0 * 4 + 3]) }.count
+            return translucent * 5 > width * height
+        }
+
         func cssTransform3D(for layer: CALayer) -> String? {
             let t = layer.transform
             guard !CATransform3DIsIdentity(t) else { return nil }
@@ -3044,7 +3174,30 @@ public final class LiveLayerToHtmlFragmentExporter {
             return "transform:matrix3d(\(matrixCss));transform-origin:\(anchorX)% \(anchorY)%;"
         }
 
-        func emitImageContentsHtml(for layer: CALayer, cgImage: CGImage) -> String {
+        /// SwiftUI draws a template symbol in white and lets Core Animation multiply it by the tint colour.
+        func tinted(_ svgMarkup: String, for layer: CALayer) -> String {
+            guard layer.responds(to: NSSelectorFromString("contentsMultiplyColor")),
+                  let rawMultiply = layer.value(forKey: "contentsMultiplyColor"),
+                  let tint = ProtoNumberFormatter.srgbComponents(of: (rawMultiply as! CGColor)),
+                  tint.r < 0.999 || tint.g < 0.999 || tint.b < 0.999 || tint.a < 0.999
+            else { return svgMarkup }
+            let colours = svgMarkup.replacingOccurrences(
+                of: "=\"#ffffff\"", with: "=\"\(ProtoNumberFormatter.hexCss(tint.r, tint.g, tint.b))\"")
+            guard tint.a < 0.999 else { return colours }
+            return "<div style=\"position:absolute;inset:0;opacity:\(ProtoNumberFormatter.compact(tint.a, maxFractionDigits: 4))\">\(colours)</div>"
+        }
+
+        func emitImageContentsHtml(for layer: CALayer, cgImage sourceImage: CGImage, isAlreadyCropped: Bool = false) -> String {
+            // `contentsRect` selects part of the image, for example one sprite of an atlas.
+            var cgImage = sourceImage
+            let part = layer.contentsRect
+            if !isAlreadyCropped, part != CGRect(x: 0, y: 0, width: 1, height: 1),
+               CGRect(x: 0, y: 0, width: 1, height: 1).contains(part), part.width > 0, part.height > 0
+            {
+                let w = CGFloat(sourceImage.width), h = CGFloat(sourceImage.height)
+                let pixels = CGRect(x: part.minX * w, y: part.minY * h, width: part.width * w, height: part.height * h)
+                cgImage = sourceImage.cropping(to: pixels) ?? sourceImage
+            }
             let uiImage = UIImage(cgImage: cgImage)
             let isOpaque = cgImageIsVisuallyOpaque(cgImage)
             let dataUrl: String
@@ -3064,10 +3217,12 @@ public final class LiveLayerToHtmlFragmentExporter {
 
             // 9-slice contentsCenter handling (respecting contentsMultiplyColor alpha for UIKit sheet drop shadows!)
             if abs(c.origin.x) > 0.001 || abs(c.origin.y) > 0.001 || abs(c.size.width - 1.0) > 0.001 || abs(c.size.height - 1.0) > 0.001 {
-                let sliceTop = c.origin.y * imageH
-                let sliceLeft = c.origin.x * imageW
-                let sliceRight = (1.0 - c.origin.x - c.size.width) * imageW
-                let sliceBottom = (1.0 - c.origin.y - c.size.height) * imageH
+                // UIKit may stretch from just outside the image. A negative border width is invalid CSS, for which
+                // Chrome draws a solid black border.
+                let sliceTop = max(0, c.origin.y * imageH)
+                let sliceLeft = max(0, c.origin.x * imageW)
+                let sliceRight = max(0, (1.0 - c.origin.x - c.size.width) * imageW)
+                let sliceBottom = max(0, (1.0 - c.origin.y - c.size.height) * imageH)
                 let bwTop = ProtoNumberFormatter.compact(sliceTop / contentScale * pixelScale)
                 let bwRight = ProtoNumberFormatter.compact(sliceRight / contentScale * pixelScale)
                 let bwBottom = ProtoNumberFormatter.compact(sliceBottom / contentScale * pixelScale)
@@ -3180,12 +3335,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             // Liquid Glass pill `CABackdropLayer`), suppress duplicate `<svg><text>` while preserving metadata!
             let alreadyCompositedInGpuSlice: Bool = !isRoot
                 && (layer.delegate is UILabel)
-                && gpuFallbackRects.contains { rect in
-                    let inter = rect.intersection(windowFramePt)
-                    guard !inter.isNull, !inter.isEmpty else { return false }
-                    let area = max(1.0, windowFramePt.width * windowFramePt.height)
-                    return (inter.width * inter.height) / area >= 0.80
-                }
+                && isShownInGpuSlice(windowFramePt, minimumCoverage: 0.80)
 
             var style = "position:absolute;box-sizing:border-box;left:\(ProtoNumberFormatter.compact(xPx))px;top:\(ProtoNumberFormatter.compact(yPx))px;width:\(ProtoNumberFormatter.compact(wPx))px;height:\(ProtoNumberFormatter.compact(hPx))px;"
             if layer.opacity < 0.999 {
@@ -3199,6 +3349,9 @@ public final class LiveLayerToHtmlFragmentExporter {
             let cornerShape = extractCornerShape(for: layer)
             let bgColor = ProtoNumberFormatter.srgbComponents(of: layer.backgroundColor)
             var hasVisibleBg = (bgColor?.a ?? 0) > 0.001
+            if !isRoot, !gpuFallbackRects.isEmpty, (bgColor?.a ?? 0) > 0.99, layer.opacity > 0.99 {
+                opaqueRepaints.append((windowFramePt, gpuFallbackRects.count))
+            }
 
             // Background + continuous squircle clipping
             if let cornerShape {
@@ -3217,6 +3370,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                 if let bgColor, hasVisibleBg {
                     style += "background:\(ProtoNumberFormatter.rgbaCss(bgColor.r, bgColor.g, bgColor.b, bgColor.a));"
                 }
+            }
+
+            if !isRoot, let clip = maskClipPath(of: layer) {
+                style += "clip-path:path('\(clip)');"
             }
 
             // Borders (CALayer borders draw inward from bounds; inset path by borderWidth / 2)
@@ -3239,9 +3396,13 @@ public final class LiveLayerToHtmlFragmentExporter {
                     let sx = ProtoNumberFormatter.compact(layer.shadowOffset.width * pixelScale)
                     let sy = ProtoNumberFormatter.compact(layer.shadowOffset.height * pixelScale)
                     let sr = ProtoNumberFormatter.compact(layer.shadowRadius * pixelScale)
-                    if cornerShape != nil && layer.masksToBounds {
+                    // Without its own background or a shadow path, a layer casts the shadow of what is drawn in it.
+                    if (cornerShape != nil && layer.masksToBounds) || (!hasVisibleBg && layer.shadowPath == nil) {
                         style += "filter:drop-shadow(\(sx)px \(sy)px \(sr)px \(shadowCss));"
                     } else {
+                        if let cornerShape, !(layer is CAGradientLayer) {
+                            style += "border-radius:\(ProtoNumberFormatter.compact(cornerShape.cornerRadiusPt * pixelScale))px;"
+                        }
                         style += "box-shadow:\(sx)px \(sy)px \(sr)px 0 \(shadowCss);"
                     }
                 }
@@ -3268,6 +3429,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
             }
             let isNativeTabBar = !isRoot && (layer.delegate is UITabBar)
+            // The label of a SwiftUI `Menu` is drawn by a distance field layer, which has no readable contents.
+            let isGlassMenuButton = layerClassName == "SDFLayer" && delegateClassName == "_UIInheritedView"
+                && windowFramePt.width <= window.bounds.width * 0.9 && windowFramePt.height <= 120
+                && windowRectHasForegroundContrast(windowFramePt)
             if alreadyCompositedInGpuSlice {
                 // Visual pixels for this layer were already captured inside an enclosing/earlier `gpuFallbackRect`
                 // (e.g. `UISegmentedControl`'s selected segment `CABackdropLayer`). Still extract text runs silently
@@ -3289,23 +3454,28 @@ public final class LiveLayerToHtmlFragmentExporter {
                         ),
                     ]
                 }
+            } else if layerClassName == "RBDrawingLayer", let slice = canvasSlice(windowFramePt) {
+                gpuFallbackSliceCount += 1
+                gpuFallbackRects.append(windowFramePt)
+                innerHtml += slice
+                skipChildrenForGpuLeaf = true
             } else if isNativeTabBar {
                 // Capture floating iOS 27 Liquid Glass UITabBar as ONE crisp 1.5x transparent PNG slice
                 // (avoids 25 duplicate CABackdropLayer/CASDFLayer mask artifacts and keeps fragments tiny).
-                if let sliceUrl = sliceWindowSnapshotDataUrl(forWindowRectPt: windowFramePt, allowJpeg: false, maxOutputScale: 1.5) {
+                if let slice = windowSliceImgHtml(windowFramePt, fallback: "native-tabbar", allowJpeg: false, maxOutputScale: 1.5) {
                     gpuFallbackSliceCount += 1
                     gpuFallbackRects.append(windowFramePt)
-                    innerHtml += "<img src=\"\(sliceUrl)\" data-stebe-fallback=\"native-tabbar\" style=\"position:absolute;left:0;top:0;width:100%;height:100%\"/>"
+                    innerHtml += slice
                     skipChildrenForGpuLeaf = true
                 }
-            } else if !isRoot && filterCheck.requiresGpuFallback {
+            } else if !isRoot && (filterCheck.requiresGpuFallback || isGlassMenuButton) {
                 if ProcessInfo.processInfo.environment["STEBE_DEBUG_GRAD"] == "1" && windowFramePt.width >= 150 {
                     fputs("GPU_FALLBACK class=\(layerClassName) del=\(delegateClassName) frame=\(windowFramePt)\n", stderr)
                 }
-                if let sliceUrl = sliceWindowSnapshotDataUrl(forWindowRectPt: windowFramePt, allowJpeg: layer.masksToBounds, maxOutputScale: 1.5) {
+                if let slice = windowSliceImgHtml(windowFramePt, fallback: "gpu-leaf", allowJpeg: layer.masksToBounds, maxOutputScale: 1.5) {
                     gpuFallbackSliceCount += 1
                     gpuFallbackRects.append(windowFramePt)
-                    innerHtml += "<img src=\"\(sliceUrl)\" data-stebe-fallback=\"gpu-leaf\" style=\"position:absolute;left:0;top:0;width:100%;height:100%\"/>"
+                    innerHtml += slice
                     skipChildrenForGpuLeaf = true
                 }
             } else if let gradLayer = layer as? CAGradientLayer, let rawColors = gradLayer.colors, !rawColors.isEmpty {
@@ -3329,6 +3499,11 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
                 if !stopParts.isEmpty {
                     hasVisibleBg = true
+                    // Core Animation rounds a gradient by its corner radius even when it does not clip its sublayers.
+                    if layer.cornerRadius > 0 {
+                        let radius = min(layer.cornerRadius, layer.bounds.width / 2, layer.bounds.height / 2)
+                        style += "border-radius:\(ProtoNumberFormatter.compact(radius * pixelScale))px;"
+                    }
                     style += "background:linear-gradient(\(ProtoNumberFormatter.compact(angleDeg, maxFractionDigits: 2))deg,\(stopParts.joined(separator: ",")));"
                 }
             } else if let shapeLayer = layer as? CAShapeLayer, let cgPath = shapeLayer.path {
@@ -3692,8 +3867,14 @@ public final class LiveLayerToHtmlFragmentExporter {
                                 ? CGFloat(run.yPx)
                                 : (pdfMatchedRun?.baselineYPx ?? CGFloat(run.yPx))
 
+                            // Chrome may lack the app's font, and ignores its tracking. The text keeps its width either way.
+                            let isMeasured = useDirectCoreText && !run.truncated && run.text.count > 1 && run.widthPx > 1
+                            let widthAttr = isMeasured
+                                ? " textLength=\"\(ProtoNumberFormatter.compact(CGFloat(run.widthPx), maxFractionDigits: 1))\" lengthAdjust=\"spacingAndGlyphs\""
+                                : ""
+
                             ctSvgTextParts.append(
-                                "<text x=\"\(ProtoNumberFormatter.compact(xVal, maxFractionDigits: 1))\" y=\"\(ProtoNumberFormatter.compact(yVal, maxFractionDigits: 1))\" font-size=\"\(ProtoNumberFormatter.compact(CGFloat(run.fontSizePx), maxFractionDigits: 2))\" style=\"\(style)\" fill=\"\(fillHex)\"\(opacityAttr)>\(ProtoNumberFormatter.htmlEscape(run.text))</text>"
+                                "<text\(widthAttr) x=\"\(ProtoNumberFormatter.compact(xVal, maxFractionDigits: 1))\" y=\"\(ProtoNumberFormatter.compact(yVal, maxFractionDigits: 1))\" font-size=\"\(ProtoNumberFormatter.compact(CGFloat(run.fontSizePx), maxFractionDigits: 2))\" style=\"white-space:pre;\(style)\" fill=\"\(fillHex)\"\(opacityAttr)>\(ProtoNumberFormatter.htmlEscape(run.text))</text>"
                             )
                             ctExtractedRuns.append(
                                 ExtractedPdfTextRun(
@@ -3717,7 +3898,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                         vectorPathCount += pdfResult.vectorPathCount
 
                         if !pdfResult.svgMarkup.isEmpty {
-                            innerHtml += pdfResult.svgMarkup
+                            innerHtml += tinted(pdfResult.svgMarkup, for: layer)
                         }
                         if !ctSvgTextParts.isEmpty {
                             let svgW = ProtoNumberFormatter.compact(pdfRect.width)
@@ -3729,7 +3910,9 @@ public final class LiveLayerToHtmlFragmentExporter {
                         vectorTextCount += pdfResult.textRuns.count
                         vectorPathCount += pdfResult.vectorPathCount
 
-                        if pdfResult.encounteredSoftMaskOrComplexShading && pdfResult.textRuns.isEmpty {
+                        if pdfResult.textRuns.isEmpty,
+                           pdfResult.encounteredSoftMaskOrComplexShading || (pdfResult.gradientCount > 0 && drawsTranslucentPixels(layer))
+                        {
                             // Pure transparency gradient / soft-mask layer (e.g. SwiftUI LinearGradient photo scrim):
                             // render ONLY this isolated CGDrawingLayer cleanly (zero photo/text baked in, ~1KB PNG!).
                             if let sliceUrl = renderIsolatedLayerDataUrl(layer, outputScale: 1.5, requireVisiblePixels: true) {
@@ -3743,7 +3926,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                                 innerHtml += "<img src=\"\(sliceUrl)\" data-stebe-fallback=\"embedded-raster\" style=\"position:absolute;left:0;top:0;width:100%;height:100%\"/>"
                             }
                             if !pdfResult.svgMarkup.isEmpty {
-                                innerHtml += pdfResult.svgMarkup
+                                innerHtml += tinted(pdfResult.svgMarkup, for: layer)
                             } else if !pdfResult.encounteredEmbeddedRasterImage && pdfResult.textRuns.isEmpty,
                                       let sliceUrl = renderIsolatedLayerDataUrl(layer, outputScale: 1.5, requireVisiblePixels: true)
                             {
@@ -3794,7 +3977,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                             _ = tmpHost.drawHierarchy(in: tmpHost.bounds, afterScreenUpdates: true)
                         }
                         if let cg = isolatedImg.cgImage {
-                            innerHtml += emitImageContentsHtml(for: layer, cgImage: cg)
+                            innerHtml += emitImageContentsHtml(for: layer, cgImage: cg, isAlreadyCropped: true)
                         } else if let sliceUrl = sliceWindowSnapshotDataUrl(forWindowRectPt: windowFramePt, allowJpeg: true) {
                             gpuFallbackSliceCount += 1
                             innerHtml += "<img src=\"\(sliceUrl)\" data-stebe-fallback=\"contents-surface\" style=\"position:absolute;left:0;top:0;width:100%;height:100%\"/>"
@@ -4119,19 +4302,40 @@ public final class LiveLayerToHtmlFragmentExporter {
         }
 
         // Recurse into visible sublayers ordered by zPosition (inserting iOS dimming scrim right behind partial-height modal sheets)
+        func containsDimmingLayer(_ layer: CALayer, depth: Int = 0) -> Bool {
+            guard !layer.isHidden, layer.opacity > 0.001 else { return false }
+            if layer.bounds.width >= window.bounds.width, layer.bounds.height >= window.bounds.height,
+               let fill = ProtoNumberFormatter.srgbComponents(of: layer.backgroundColor),
+               fill.a > 0.02, fill.a < 0.95, max(fill.r, fill.g, fill.b) < 0.1 { return true }
+            return depth < 3 && (layer.sublayers ?? []).contains { containsDimmingLayer($0, depth: depth + 1) }
+        }
+
+        func containsPopover(_ layer: CALayer, depth: Int = 0) -> Bool {
+            if let view = layer.delegate as? UIView, String(describing: type(of: view)).contains("Popover") { return true }
+            return depth < 3 && (layer.sublayers ?? []).contains { containsPopover($0, depth: depth + 1) }
+        }
+
         func renderSublayers(of layer: CALayer, isRoot: Bool, parentNodeId: String) -> String {
             let visibleSublayers = (layer.sublayers ?? [])
                 .filter { !$0.isHidden && $0.opacity > 0.001 && $0.bounds.width > 0 && $0.bounds.height > 0 }
                 .sorted { $0.zPosition < $1.zPosition }
             var parts: [String] = []
-            for sub in visibleSublayers {
+            for (index, sub) in visibleSublayers.enumerated() {
+                if isRoot {
+                    presentedAbove = Array(visibleSublayers[(index + 1)...])
+                    cachedWindowSnapshot = nil
+                }
                 if isRoot, let sheetRoot = presentedSheetTopTransitionLayer, sub === sheetRoot {
                     // Never let background-screen `gpuFallbackRects` (such as an underlying `UITabBar` behind a modal sheet)
                     // suppress foreground modal sheet layers!
                     gpuFallbackRects.removeAll()
+                    opaqueRepaints.removeAll()
                     let fullW = ProtoNumberFormatter.compact(window.bounds.width * pixelScale)
                     let fullH = ProtoNumberFormatter.compact(window.bounds.height * pixelScale)
-                    parts.append("<div data-stebe-sheet-dim=\"true\" style=\"position:absolute;left:0;top:0;width:\(fullW)px;height:\(fullH)px;background:rgba(0,0,0,0.24);pointer-events:none\"></div>")
+                    // UIKit does not dim the screen behind a popover, and the dimming layer of an alert is exported as it is.
+                    if !containsPopover(sheetRoot), !containsDimmingLayer(sheetRoot) {
+                        parts.append("<div data-stebe-sheet-dim=\"true\" style=\"position:absolute;left:0;top:0;width:\(fullW)px;height:\(fullH)px;background:rgba(0,0,0,0.24);pointer-events:none\"></div>")
+                    }
                 }
                 parts.append(walkLayer(sub, isRoot: false, parentNodeId: parentNodeId))
             }
@@ -4283,12 +4487,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             // Only enforce on text actually intersecting the visible viewport (not off-screen scrolled rows).
             guard item.frameInWindowPt.intersects(topVisibleFrame) else { continue }
             // Skip text rendered exclusively inside a GPU backdrop slice (verified by Catalyst-vs-HTML pixel parity).
-            let insideGpuBackdrop = gpuFallbackRects.contains { rect in
-                let inter = rect.intersection(item.frameInWindowPt)
-                guard !inter.isNull && !inter.isEmpty else { return false }
-                let itemArea = max(1.0, item.frameInWindowPt.width * item.frameInWindowPt.height)
-                return (inter.width * inter.height) / itemArea >= 0.85
-            }
+            let insideGpuBackdrop = isShownInGpuSlice(item.frameInWindowPt, minimumCoverage: 0.85)
             if insideGpuBackdrop { continue }
             // Skip purely numeric or symbol-only accessibility hints.
             let hasLetters = candidate.unicodeScalars.contains { CharacterSet.letters.contains($0) }
