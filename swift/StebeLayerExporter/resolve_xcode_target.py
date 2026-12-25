@@ -193,6 +193,83 @@ def derive_swift_version_and_flags(merged_settings: dict) -> tuple[str, list[str
     return swift_ver, host_flags
 
 
+# Files that Xcode compiles, or that never go into the app bundle as they are. Apps that need compiled storyboards or
+# string catalogs at run time can use the xcode engine.
+NOT_COPIED_SUFFIXES = {
+    ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".h", ".hpp", ".s", ".metal", ".modulemap", ".xcconfig", ".entitlements",
+    ".xcassets", ".icon", ".storyboard", ".xib", ".xcstrings", ".xcdatamodeld", ".xcmappingmodel", ".mlmodel", ".mlpackage",
+    ".intentdefinition", ".docc", ".xctestplan", ".xcodeproj", ".xcworkspace", ".framework", ".xcframework", ".a", ".dylib",
+}
+
+
+def resource_entries(path: pathlib.Path) -> list[dict]:
+    """Where Xcode puts a resource file: at the top of the bundle, or in its .lproj folder."""
+    if path.name.startswith(".") or path.suffix.lower() in NOT_COPIED_SUFFIXES or path.name == "Info.plist":
+        return []
+    parent = path.parent.name
+    rel = f"{parent}/{path.name}" if parent.endswith(".lproj") else path.name
+    return [{"sourcePath": str(path.resolve()), "bundleRelativePath": rel}]
+
+
+def folder_bundle_resources(folder: pathlib.Path, excluded: set[str]) -> list[dict]:
+    """The resources of a folder that Xcode keeps in sync with the target."""
+    found = []
+
+    def visit(directory: pathlib.Path):
+        for entry in sorted(directory.iterdir()):
+            if entry.name.startswith(".") or entry.relative_to(folder).as_posix() in excluded:
+                continue
+            # A directory with a suffix, such as Fonts.bundle, is one resource.
+            if entry.is_dir() and (not entry.suffix or entry.suffix == ".lproj"):
+                visit(entry)
+            else:
+                found.extend(resource_entries(entry))
+
+    visit(folder)
+    return found
+
+
+def merge_bundle_resources(*lists: list[dict]) -> list[dict]:
+    by_rel = {}
+    for entry in (e for entries in lists for e in entries):
+        by_rel[entry["bundleRelativePath"]] = entry
+    return list(by_rel.values())
+
+
+def pbx_locator(objects: dict, srcroot: pathlib.Path):
+    """Returns a function that finds the path of a file reference through its groups."""
+    parents = {child: gid for gid, obj in objects.items() for child in obj.get("children", []) if isinstance(child, str)}
+
+    def location(oid: str) -> pathlib.Path:
+        obj = objects.get(oid, {})
+        path = obj.get("path", "")
+        if obj.get("sourceTree") == "<absolute>":
+            return pathlib.Path(path)
+        if obj.get("sourceTree") == "SOURCE_ROOT" or oid not in parents:
+            return srcroot / path
+        return location(parents[oid]) / path
+
+    return location
+
+
+def pbx_phase_bundle_resources(objects: dict, app_target: dict, srcroot: pathlib.Path) -> list[dict]:
+    """The files of the target's Copy Bundle Resources phase."""
+    location = pbx_locator(objects, srcroot)
+    found = []
+    for pid in app_target.get("buildPhases", []):
+        phase = objects.get(pid, {})
+        if phase.get("isa") != "PBXResourcesBuildPhase":
+            continue
+        for build_file in phase.get("files", []):
+            ref = objects.get(build_file, {}).get("fileRef", "")
+            # A localised resource is a group with one file per language.
+            for oid in objects.get(ref, {}).get("children", []) if objects.get(ref, {}).get("isa") == "PBXVariantGroup" else [ref]:
+                path = location(oid)
+                if path.exists():
+                    found.extend(resource_entries(path))
+    return found
+
+
 def extract_script_phase_bundle_resources(scripts: list[str], srcroot: pathlib.Path) -> list[dict]:
     bundle_resources = []
     for script in scripts:
@@ -254,6 +331,7 @@ def parse_pbxproj(xcodeproj_path: pathlib.Path, pbxproj_file: pathlib.Path, requ
 
     host_source_dirs = []
     asset_catalogs = []
+    synced_resources = []
     for gid in app_target.get("fileSystemSynchronizedGroups", []):
         g = objects.get(gid, {})
         rel = g.get("path", "")
@@ -261,6 +339,13 @@ def parse_pbxproj(xcodeproj_path: pathlib.Path, pbxproj_file: pathlib.Path, requ
             gdir = (srcroot / rel).resolve()
             if gdir.is_dir():
                 host_source_dirs.append(str(gdir))
+                excluded = {
+                    name
+                    for eid in g.get("exceptions", [])
+                    if objects.get(objects.get(eid, {}).get("target", ""), {}) is app_target
+                    for name in objects[eid].get("membershipExceptions", [])
+                }
+                synced_resources.extend(folder_bundle_resources(gdir, excluded))
                 for xc in sorted(gdir.rglob("*.xcassets")):
                     asset_catalogs.append(str(xc.resolve()))
 
@@ -286,7 +371,11 @@ def parse_pbxproj(xcodeproj_path: pathlib.Path, pbxproj_file: pathlib.Path, requ
         phase = objects.get(pid, {})
         if phase.get("isa") == "PBXShellScriptBuildPhase":
             scripts.append(phase.get("shellScript", ""))
-    bundle_resources = extract_script_phase_bundle_resources(scripts, srcroot)
+    bundle_resources = merge_bundle_resources(
+        synced_resources,
+        pbx_phase_bundle_resources(objects, app_target, srcroot),
+        extract_script_phase_bundle_resources(scripts, srcroot),
+    )
 
     wanted_products = list(requested_products_override or [])
     if not wanted_products:
@@ -577,6 +666,7 @@ def parse_xcproj(xcodeproj_path: pathlib.Path, xcproj_file: pathlib.Path, reques
                 for xc in sorted(fdir.rglob("*.xcassets")):
                     add_unique(asset_catalogs, str(xc.resolve()))
 
+                excluded = set()
                 for exc in node.get("membership-exceptions", []):
                     if not isinstance(exc, dict):
                         continue
@@ -585,8 +675,11 @@ def parse_xcproj(xcodeproj_path: pathlib.Path, xcproj_file: pathlib.Path, reques
                         continue
                     for ex_rel in exc.get("exclusions", []):
                         if isinstance(ex_rel, str) and ex_rel.strip("/"):
+                            excluded.add(ex_rel.strip("/"))
                             ex_abs = (fdir / ex_rel).resolve()
                             add_unique(exclude_substrings, str(ex_abs))
+                if target_name in members:
+                    project_resources.extend(folder_bundle_resources(fdir, excluded))
                 continue
 
             if kind in ("group", "variant-group", "version-group") or has_children:
@@ -615,7 +708,10 @@ def parse_xcproj(xcodeproj_path: pathlib.Path, xcproj_file: pathlib.Path, reques
                     add_unique(member_swift_dirs, str(fpath.parent))
                 else:
                     add_unique(unassigned_swift_dirs, str(fpath.parent))
+            elif belongs and fpath.exists():
+                project_resources.extend(resource_entries(fpath))
 
+    project_resources = []
     walk_files(proj_json.get("files", []), srcroot)
 
     for mdir in member_swift_dirs:
@@ -637,7 +733,7 @@ def parse_xcproj(xcodeproj_path: pathlib.Path, xcproj_file: pathlib.Path, reques
     for phase in app_target.get("build-phases", []):
         if isinstance(phase, dict) and phase.get("kind") == "script":
             scripts.append(phase.get("script", ""))
-    bundle_resources = extract_script_phase_bundle_resources(scripts, srcroot)
+    bundle_resources = merge_bundle_resources(project_resources, extract_script_phase_bundle_resources(scripts, srcroot))
 
     wanted_products = list(requested_products_override or [])
     referenced_packages = set()

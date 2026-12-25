@@ -1085,6 +1085,8 @@ final class StebeSwiftInstrumenter: SyntaxRewriter {
             let filteredAttrs = node.attributes.filter { $0.trimmedDescription != "@main" }
             var stripped = node
             stripped.attributes = filteredAttrs
+            // The line break before `@main` belonged to the attribute. Without it, the declaration joins the line above.
+            stripped.leadingTrivia = node.leadingTrivia
             return super.visit(stripped)
         }
 

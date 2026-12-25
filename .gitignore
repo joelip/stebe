@@ -6,3 +6,4 @@
 **/.stebe-out/
 *.xcuserdata
 *.xcworkspace/xcuserdata/
+__pycache__/

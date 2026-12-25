@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -159,17 +160,17 @@ type RuntimeUnverifiedSiteRecord struct {
 }
 
 type RuntimeStackedStateRecord struct {
-	StateID                         string   `json:"stateId"`
-	DisplayTitle                    string   `json:"displayTitle"`
-	StateGroup                      string   `json:"stateGroup"`
-	IsDefaultState                  bool     `json:"isDefaultState"`
-	CallerScreenSiteID              string   `json:"callerScreenSiteId"`
-	ScenarioID                      string   `json:"scenarioId"`
-	ModelStateSummary               string   `json:"modelStateSummary"`
-	BehaviouralHash                 string   `json:"behaviouralHash"`
-	VisualGroupKey                  string   `json:"visualGroupKey"`
-	HasSameVisualDifferentNextAct   bool     `json:"hasSameVisualDifferentNextAction"`
-	DistinctNextActionDescriptions  []string `json:"distinctNextActionDescriptions"`
+	StateID                        string   `json:"stateId"`
+	DisplayTitle                   string   `json:"displayTitle"`
+	StateGroup                     string   `json:"stateGroup"`
+	IsDefaultState                 bool     `json:"isDefaultState"`
+	CallerScreenSiteID             string   `json:"callerScreenSiteId"`
+	ScenarioID                     string   `json:"scenarioId"`
+	ModelStateSummary              string   `json:"modelStateSummary"`
+	BehaviouralHash                string   `json:"behaviouralHash"`
+	VisualGroupKey                 string   `json:"visualGroupKey"`
+	HasSameVisualDifferentNextAct  bool     `json:"hasSameVisualDifferentNextAction"`
+	DistinctNextActionDescriptions []string `json:"distinctNextActionDescriptions"`
 }
 
 type RuntimeScreenSiteRecord struct {
@@ -261,7 +262,7 @@ func LoadTargetConfig(absAppDir string) (*StebeTargetConfig, error) {
 }
 
 // InspectTargetInputPath classifies an application directory or Xcode project path
-// (supporting `.xcodeproj`, `.xcodeproj/project.xcproj`, `.xcodeproj/project.pbxproj`, and standalone `.xcproj`).
+// (supporting `.xcodeproj`, `.xcodeproj/project.xcproj`, `.xcodeproj/project.pbxproj`, and standalone `.xcproj`, and `.xcworkspace`).
 func InspectTargetInputPath(rawPath string) (absTarget string, isProjectTarget bool, projectParentDir string, err error) {
 	abs, err := filepath.Abs(rawPath)
 	if err != nil {
@@ -272,7 +273,7 @@ func InspectTargetInputPath(rawPath string) (absTarget string, isProjectTarget b
 	if (base == "project.xcproj" || base == "project.pbxproj") && strings.HasSuffix(parent, ".xcodeproj") {
 		return abs, true, filepath.Dir(parent), nil
 	}
-	if strings.HasSuffix(abs, ".xcodeproj") || strings.HasSuffix(abs, ".xcproj") || base == "project.pbxproj" {
+	if strings.HasSuffix(abs, ".xcworkspace") || strings.HasSuffix(abs, ".xcodeproj") || strings.HasSuffix(abs, ".xcproj") || base == "project.pbxproj" {
 		return abs, true, parent, nil
 	}
 	return abs, false, abs, nil
@@ -315,12 +316,18 @@ func ResolveApplicationSwiftDirectories(absAppDir string) (baseDir string, exclu
 	if resolverScript != "" {
 		cmd := exec.Command("python3", resolverScript, absAppDir)
 		out, rErr := cmd.Output()
+		// The resolver only understands SwiftUI projects. Xcode can build many others, so analyse every
+		// source file next to the project or workspace instead.
+		scanNextToProject := func() (string, []string, []string, error) {
+			if _, sErr := os.Stat(absAppDir); sErr != nil {
+				return "", nil, nil, sErr
+			}
+			addDir(projParentDir)
+			return projParentDir, []string{"/build/", "/DerivedData/", "/Pods/", "/Carthage/", "/.build/", "/.stebe-out/", "Tests/"}, dirs, nil
+		}
 		if rErr != nil {
 			if isProjTarget {
-				if ee, ok := rErr.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
-					return "", nil, nil, fmt.Errorf("resolve Xcode target %s: %s", absAppDir, strings.TrimSpace(string(ee.Stderr)))
-				}
-				return "", nil, nil, fmt.Errorf("resolve Xcode target %s: %w", absAppDir, rErr)
+				return scanNextToProject()
 			}
 		} else {
 			var resolved StebeTargetConfig
@@ -344,6 +351,8 @@ func ResolveApplicationSwiftDirectories(absAppDir string) (baseDir string, exclu
 				}
 				if !isProjTarget {
 					addDir(absAppDir)
+				} else if len(dirs) == 0 {
+					return scanNextToProject()
 				}
 				return baseDir, excludes, dirs, nil
 			}
@@ -376,7 +385,47 @@ func ResolveApplicationSwiftDirectories(absAppDir string) (baseDir string, exclu
 	return baseDir, excludes, dirs, nil
 }
 
-// ComputeSourceTreeHash hashes all `.swift`, `stebe_target.json`, and Xcode project files across the application directories.
+// WalkApplicationSwiftFiles calls visit for every Swift source of the application.
+func WalkApplicationSwiftFiles(absAppDir string, visit func(path string) error) error {
+	_, excludes, dirs, err := ResolveApplicationSwiftDirectories(absAppDir)
+	if err != nil {
+		return err
+	}
+	for _, dir := range dirs {
+		err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if entry.IsDir() {
+				if strings.HasPrefix(entry.Name(), ".") && path != dir {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if filepath.Ext(path) != ".swift" {
+				return nil
+			}
+			for _, ex := range excludes {
+				if ex != "" && strings.Contains(path, ex) {
+					return nil
+				}
+			}
+			return visit(path)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Other files that change what an app looks like, hashed so that `serve` rebuilds after editing them.
+var hashedResourceExtensions = map[string]bool{
+	".m": true, ".mm": true, ".c": true, ".h": true, ".metal": true, ".xib": true, ".storyboard": true,
+	".strings": true, ".stringsdict": true, ".xcstrings": true, ".xcconfig": true, ".plist": true,
+}
+
+// ComputeSourceTreeHash hashes all `.swift`, `stebe_target.json`, resource and Xcode project files across the application directories.
 func ComputeSourceTreeHash(absAppDir string) (string, error) {
 	normTarget, isProjTarget, projParentDir, nErr := InspectTargetInputPath(absAppDir)
 	if nErr == nil {
@@ -408,7 +457,8 @@ func ComputeSourceTreeHash(absAppDir string) (string, error) {
 			}
 			ext := filepath.Ext(path)
 			name := entry.Name()
-			if ext != ".swift" && name != "stebe_target.json" && name != "project.pbxproj" && name != "project.xcproj" && ext != ".xcproj" {
+			isResource := hashedResourceExtensions[ext] || strings.Contains(path, ".xcassets/")
+			if ext != ".swift" && !isResource && name != "stebe_target.json" && name != "project.pbxproj" && name != "project.xcproj" && ext != ".xcproj" {
 				return nil
 			}
 			for _, ex := range excludes {
@@ -704,17 +754,17 @@ func AssembleApplicationScreenGraph(
 			var states []*stebev1.StackedScreenState
 			for _, st := range rs.StackedStates {
 				states = append(states, &stebev1.StackedScreenState{
-					StateId:                           st.StateID,
-					DisplayTitle:                      st.DisplayTitle,
-					StateGroup:                        st.StateGroup,
-					IsDefaultState:                    st.IsDefaultState,
-					CallerScreenSiteId:                st.CallerScreenSiteID,
-					ScenarioId:                        st.ScenarioID,
-					ModelStateSummary:                 st.ModelStateSummary,
-					BehaviouralHash:                   st.BehaviouralHash,
-					VisualGroupKey:                    st.VisualGroupKey,
-					HasSameVisualDifferentNextAction:  st.HasSameVisualDifferentNextAct,
-					DistinctNextActionDescriptions:    st.DistinctNextActionDescriptions,
+					StateId:                          st.StateID,
+					DisplayTitle:                     st.DisplayTitle,
+					StateGroup:                       st.StateGroup,
+					IsDefaultState:                   st.IsDefaultState,
+					CallerScreenSiteId:               st.CallerScreenSiteID,
+					ScenarioId:                       st.ScenarioID,
+					ModelStateSummary:                st.ModelStateSummary,
+					BehaviouralHash:                  st.BehaviouralHash,
+					VisualGroupKey:                   st.VisualGroupKey,
+					HasSameVisualDifferentNextAction: st.HasSameVisualDifferentNextAct,
+					DistinctNextActionDescriptions:   st.DistinctNextActionDescriptions,
 				})
 			}
 
@@ -1046,7 +1096,7 @@ func AssembleApplicationScreenGraph(
 		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
 	} else if len(allUnverified) > 0 {
 		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_UNVERIFIED
-	} else if runtime.HitExplorationLimit {
+	} else if runtime.HitExplorationLimit || hasPartlyCheckedScreen(graph) {
 		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
 	} else {
 		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED
@@ -1330,14 +1380,31 @@ func ComputeSymbolBlastRadius(
 			}
 			reachableSymbols := map[string]bool{matchedSym.SymbolName: true}
 			q := []string{matchedSym.SymbolName}
-			for len(q) > 0 && len(reachableSymbols) < 120 {
+			reach := func(symbol string) {
+				if symbol != "" && !reachableSymbols[symbol] {
+					reachableSymbols[symbol] = true
+					q = append(q, symbol)
+				}
+			}
+			for len(q) > 0 && len(reachableSymbols) < maxImpactSymbols {
 				cur := q[0]
 				q = q[1:]
 				for _, caller := range revGeneral[cur] {
-					if !reachableSymbols[caller] {
-						reachableSymbols[caller] = true
-						q = append(q, caller)
+					reach(caller)
+					// Code in a method affects whoever uses its type. Members are named "Type.member".
+					if dot := strings.LastIndex(caller, "."); dot > 0 {
+						reach(caller[:dot])
+						reach(lastDotSegment(caller[:dot]))
 					}
+				}
+			}
+			if len(q) > 0 {
+				addNote(fmt.Sprintf("INCOMPLETE: more than %d symbols depend on this one, so some affected screens may be missing.", maxImpactSymbols))
+			}
+			// UIKit screens are classes, not Views.
+			for _, s := range graph.ScreenSites {
+				if reachableSymbols[s.SwiftTypeName] {
+					affectedSiteIDs[s.ScreenSiteId] = true
 				}
 			}
 
@@ -1483,6 +1550,15 @@ func ComputeSymbolBlastRadius(
 }
 
 // Helpers
+
+const maxImpactSymbols = 400
+
+// hasPartlyCheckedScreen is true for every app with UIKit screens, which have no branch probes.
+func hasPartlyCheckedScreen(graph *stebev1.ApplicationScreenGraph) bool {
+	return slices.ContainsFunc(graph.ScreenSites, func(s *stebev1.ScreenSiteDefinition) bool {
+		return s.CoverageStatus == stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
+	})
+}
 
 func parseCoverageStatus(raw string) stebev1.GraphCoverageStatus {
 	switch raw {
