@@ -8,8 +8,10 @@
 package visualproof
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -17,10 +19,12 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,21 +68,24 @@ type ScreenParityResult struct {
 }
 
 type SimulatorReferenceSpec struct {
-	Label           string
-	FragmentPrefix  string
-	SimulatorPng    string
+	Label          string
+	FragmentPrefix string
+	SimulatorPng   string
 }
 
 type VisualParityReport struct {
-	GeneratedAtISO8601     string               `json:"generated_at_iso8601"`
-	RendersDirectory       string               `json:"renders_directory"`
-	ChromeExecutablePath   string               `json:"chrome_executable_path"`
-	AllScreensContactSheet string               `json:"all_screens_contact_sheet"`
-	ParityContactSheet     string               `json:"parity_contact_sheet,omitempty"`
-	ScreenCount            int                  `json:"screen_count"`
-	AverageContentDiffPct  float64              `json:"average_content_diff_pct"`
-	MaxContentDiffPct      float64              `json:"max_content_diff_pct"`
-	Screens                []ScreenParityResult `json:"screens"`
+	GeneratedAtISO8601     string `json:"generated_at_iso8601"`
+	RendersDirectory       string `json:"renders_directory"`
+	ChromeExecutablePath   string `json:"chrome_executable_path"`
+	AllScreensContactSheet string `json:"all_screens_contact_sheet"`
+	ParityContactSheet     string `json:"parity_contact_sheet,omitempty"`
+	// ScreenCount is the number of screenshots that Chrome really made.
+	ScreenCount int `json:"screen_count"`
+	// UnprovenVariantCount counts exported variants without a screenshot. The contact sheet shows one per state.
+	UnprovenVariantCount  int                  `json:"unproven_variant_count"`
+	AverageContentDiffPct float64              `json:"average_content_diff_pct"`
+	MaxContentDiffPct     float64              `json:"max_content_diff_pct"`
+	Screens               []ScreenParityResult `json:"screens"`
 }
 
 type Options struct {
@@ -87,6 +94,8 @@ type Options struct {
 	MaxWorkers          int
 	FullMatrix          bool
 	SimulatorReferences []SimulatorReferenceSpec
+	// Browser is an already launched Chrome. When nil, one is launched for this call.
+	Browser *Browser
 }
 
 var (
@@ -122,7 +131,7 @@ func GenerateVisualProofs(ctx context.Context, opts Options) (*VisualParityRepor
 		return nil, fmt.Errorf("headless Chrome not found for visual HTML proof rendering")
 	}
 	if opts.MaxWorkers <= 0 {
-		opts.MaxWorkers = 4
+		opts.MaxWorkers = min(max(runtime.NumCPU()/2, 2), 8)
 	}
 
 	manifestPath := filepath.Join(opts.RendersDir, "render_manifest.json")
@@ -140,26 +149,37 @@ func GenerateVisualProofs(ctx context.Context, opts Options) (*VisualParityRepor
 
 	selectedEntries := selectEntriesForChromeProof(entries, opts.FullMatrix, opts.SimulatorReferences)
 
-	tempWrapDir, err := os.MkdirTemp("", "stebe-chrome-wrap-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp wrapper dir: %w", err)
-	}
-	defer os.RemoveAll(tempWrapDir)
+	browser := &browserSupervisor{chromePath: opts.ChromePath, current: opts.Browser}
+	defer browser.close()
 
 	results := make([]ScreenParityResult, len(selectedEntries))
-	sem := make(chan struct{}, opts.MaxWorkers)
+	indexes := make(chan int, len(selectedEntries))
+	for i := range selectedEntries {
+		indexes <- i
+	}
+	close(indexes)
 	var wg sync.WaitGroup
-
-	for idx, entry := range selectedEntries {
+	for w := 0; w < min(opts.MaxWorkers, len(selectedEntries)); w++ {
 		wg.Add(1)
-		go func(i int, e RenderManifestEntry) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[i] = renderAndDiffOne(ctx, opts.ChromePath, opts.RendersDir, tempWrapDir, e)
-		}(idx, entry)
+			var tab *browserTab
+			for i := range indexes {
+				results[i] = renderAndDiffOne(ctx, browser, &tab, opts.RendersDir, selectedEntries[i])
+			}
+		}()
 	}
 	wg.Wait()
+
+	screenshots := 0
+	for _, r := range results {
+		if r.ErrorMessage == "" {
+			screenshots++
+		}
+	}
+	if screenshots == 0 {
+		return nil, fmt.Errorf("Chrome could not render any of %d screens: %s", len(results), results[0].ErrorMessage)
+	}
 
 	var sumDiff, maxDiff float64
 	validCount := 0
@@ -196,11 +216,12 @@ func GenerateVisualProofs(ctx context.Context, opts Options) (*VisualParityRepor
 		ChromeExecutablePath:   opts.ChromePath,
 		AllScreensContactSheet: filepath.Base(allSheetPath),
 		ParityContactSheet:     filepath.Base(paritySheetPath),
-		ScreenCount:            len(results),
+		ScreenCount:            screenshots,
 		AverageContentDiffPct:  avgDiff,
 		MaxContentDiffPct:      round2(maxDiff),
 		Screens:                results,
 	}
+	report.UnprovenVariantCount = len(entries) - screenshots
 	if paritySheetPath == "" {
 		report.ParityContactSheet = ""
 	}
@@ -217,9 +238,9 @@ func GenerateVisualProofs(ctx context.Context, opts Options) (*VisualParityRepor
 
 func renderAndDiffOne(
 	ctx context.Context,
-	chromePath string,
+	browser *browserSupervisor,
+	tab **browserTab,
 	rendersDir string,
-	tempWrapDir string,
 	entry RenderManifestEntry,
 ) ScreenParityResult {
 	stem := strings.TrimSuffix(entry.FragmentHtmlPath, ".fragment.html")
@@ -264,36 +285,23 @@ func renderAndDiffOne(
 	defer os.Remove(wrapHtmlPath)
 
 	outPngPath := filepath.Join(rendersDir, htmlPngName)
-	profileDir := filepath.Join(tempWrapDir, "prof-"+stem)
-	_ = os.MkdirAll(profileDir, 0o755)
 
 	// Render at 1.5x matching Catalyst's reference.png pixel dimensions (603x1311 for 402x874).
 	// Placing the temporary wrapper inside absRendersDir + --allow-file-access-from-files ensures
 	// CSS mask:url(assets/...) SF Symbols load identically under file:// and http://.
-	cmd := exec.CommandContext(
-		ctx,
-		chromePath,
-		"--headless=new",
-		"--disable-gpu",
-		"--allow-file-access-from-files",
-		"--hide-scrollbars",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-extensions",
-		"--user-data-dir="+profileDir,
-		fmt.Sprintf("--window-size=%d,%d", widthPt, heightPt),
-		"--force-device-scale-factor=1.5",
-		"--screenshot="+outPngPath,
-		"file://"+filepath.ToSlash(wrapHtmlPath),
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		res.ErrorMessage = fmt.Sprintf("chrome render failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	pageURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(wrapHtmlPath)}).String()
+	pngBytes, err := screenshotWithRetry(ctx, browser, tab, pageURL, widthPt, heightPt)
+	if err == nil {
+		err = os.WriteFile(outPngPath, pngBytes, 0o644)
+	}
+	if err != nil {
+		res.ErrorMessage = fmt.Sprintf("chrome render failed: %v", err)
 		return res
 	}
 
 	if entry.ReferencePngPath != "" {
 		refImg, err1 := decodeImage(filepath.Join(rendersDir, entry.ReferencePngPath))
-		htmlImg, err2 := decodeImage(outPngPath)
+		htmlImg, _, err2 := image.Decode(bytes.NewReader(pngBytes))
 		if err1 != nil || err2 != nil {
 			res.ErrorMessage = fmt.Sprintf("decode png diff failed: ref=%v html=%v", err1, err2)
 			return res
@@ -306,6 +314,39 @@ func renderAndDiffOne(
 		res.ContentAreaChangedPixelPct = round2(contentChanged)
 	}
 	return res
+}
+
+// screenshotWithRetry replaces the tab once if a page fails or hangs, and Chrome itself if it exited.
+func screenshotWithRetry(ctx context.Context, browsers *browserSupervisor, tab **browserTab, url string, width, height int) (png []byte, err error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		var browser *Browser
+		if browser, err = browsers.get(); err != nil {
+			return nil, err
+		}
+		if *tab != nil && (*tab).browser != browser {
+			*tab = nil
+		}
+		pageCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if *tab == nil {
+			*tab, err = browser.newTab(pageCtx)
+		}
+		if err == nil {
+			png, err = (*tab).screenshot(pageCtx, url, width, height)
+		}
+		cancel()
+		if err == nil {
+			return png, nil
+		}
+		if errors.Is(err, errBrowserClosed) {
+			*tab = nil
+			continue
+		}
+		if *tab != nil {
+			(*tab).close()
+			*tab = nil
+		}
+	}
+	return nil, err
 }
 
 func extractFragmentDimensions(html string) (int, int) {
@@ -341,20 +382,21 @@ func computePixelDiff(a, b image.Image, skipTopFraction float64) (fullMaePct, co
 	if w == 0 || h == 0 || bb.Dx() == 0 || bb.Dy() == 0 {
 		return 100, 100, 100
 	}
+	ra, rb := toRGBA(a), toRGBA(b)
 	skipY := int(math.Round(float64(h) * skipTopFraction))
 
 	var fullSum, contentSum float64
 	var fullPixels, contentPixels, contentChanged int64
 
 	for y := 0; y < h; y++ {
-		by := bb.Min.Y + (y * bb.Dy()) / h
+		by := (y * bb.Dy()) / h
 		for x := 0; x < w; x++ {
-			bx := bb.Min.X + (x * bb.Dx()) / w
-			r1, g1, b1, _ := a.At(ab.Min.X+x, ab.Min.Y+y).RGBA()
-			r2, g2, b2, _ := b.At(bx, by).RGBA()
-			dr := math.Abs(float64(r1>>8) - float64(r2>>8))
-			dg := math.Abs(float64(g1>>8) - float64(g2>>8))
-			db := math.Abs(float64(b1>>8) - float64(b2>>8))
+			bx := (x * bb.Dx()) / w
+			p := ra.Pix[y*ra.Stride+x*4:]
+			q := rb.Pix[by*rb.Stride+bx*4:]
+			dr := math.Abs(float64(p[0]) - float64(q[0]))
+			dg := math.Abs(float64(p[1]) - float64(q[1]))
+			db := math.Abs(float64(p[2]) - float64(q[2]))
 			avgCh := (dr + dg + db) / (3.0 * 255.0)
 			fullSum += avgCh
 			fullPixels++
@@ -378,6 +420,15 @@ func computePixelDiff(a, b image.Image, skipTopFraction float64) (fullMaePct, co
 	return fullMaePct, contentMaePct, contentChangedPct
 }
 
+func toRGBA(img image.Image) *image.RGBA {
+	if rgba, ok := img.(*image.RGBA); ok && rgba.Rect.Min == (image.Point{}) {
+		return rgba
+	}
+	out := image.NewRGBA(image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy()))
+	draw.Draw(out, out.Rect, img, img.Bounds().Min, draw.Src)
+	return out
+}
+
 func selectEntriesForChromeProof(
 	entries []RenderManifestEntry,
 	fullMatrix bool,
@@ -392,28 +443,32 @@ func selectEntriesForChromeProof(
 	primaryState := entries[0].StateID
 	primaryScenario := entries[0].ScenarioID
 
-	seenPrimaryState := map[string]bool{}
+	// Every state gets one cell: its closest variant to the primary device, light, default text. An app can be
+	// locked to dark mode, and a variant can be missing.
+	bestVariant := map[string]int{}
+	for idx, e := range entries {
+		k := e.ScreenSiteID + "#" + e.StateID + "@" + e.ScenarioID
+		if best, ok := bestVariant[k]; !ok || variantDistance(e) < variantDistance(entries[best]) {
+			bestVariant[k] = idx
+		}
+	}
 	for idx, e := range entries {
 		dyn := e.DynamicTypeSize
 		if dyn == "" {
 			dyn = "default"
 		}
-		// 1. Every unique (screenSiteId, stateId, scenarioId) at iPhone 17 Pro Light Default
-		if e.DeviceProfileID == "iphone-17-pro" && e.Appearance == "light" && dyn == "default" {
-			k := e.ScreenSiteID + "#" + e.StateID + "@" + e.ScenarioID
-			if !seenPrimaryState[k] {
-				seenPrimaryState[k] = true
-				chosenIdx[idx] = true
-				chosen = append(chosen, e)
-				continue
-			}
+		// 1. The best variant of every unique (screenSiteId, stateId, scenarioId)
+		if bestVariant[e.ScreenSiteID+"#"+e.StateID+"@"+e.ScenarioID] == idx {
+			chosenIdx[idx] = true
+			chosen = append(chosen, e)
+			continue
 		}
-		// 2. Representative Dark, 12 mini, and AX1 Dynamic Type proofs on the entry screen
+		// 2. Representative Dark, second device, and AX1 Dynamic Type proofs on the entry screen
 		if e.ScreenSiteID == primarySite && e.StateID == primaryState && e.ScenarioID == primaryScenario {
-			isDarkSample := (e.DeviceProfileID == "iphone-17-pro" && e.Appearance == "dark" && dyn == "default")
-			isMiniSample := ((e.DeviceProfileID == "iphone-12-mini" || e.DeviceProfileID == "iphone-13-mini") && e.Appearance == "light" && dyn == "default")
-			isAxSample := (e.DeviceProfileID == "iphone-17-pro" && e.Appearance == "light" && dyn != "default")
-			if isDarkSample || isMiniSample || isAxSample {
+			isDarkSample := (isPrimaryDevice(e.DeviceProfileID) && e.Appearance == "dark" && dyn == "default")
+			isOtherDeviceSample := (!isPrimaryDevice(e.DeviceProfileID) && e.Appearance == "light" && dyn == "default")
+			isAxSample := (isPrimaryDevice(e.DeviceProfileID) && e.Appearance == "light" && dyn != "default")
+			if isDarkSample || isOtherDeviceSample || isAxSample {
 				chosenIdx[idx] = true
 				chosen = append(chosen, e)
 				continue
@@ -434,15 +489,30 @@ func selectEntriesForChromeProof(
 	return chosen
 }
 
-func buildAllScreensContactSheet(rendersDir string, screens []ScreenParityResult, outPath string) error {
-	var selected []ScreenParityResult
-	for _, s := range screens {
-		if s.ErrorMessage == "" {
-			selected = append(selected, s)
-		}
+// isPrimaryDevice reports whether a build explored the app on this device.
+func isPrimaryDevice(id string) bool { return id == "iphone-17-pro" }
+
+func variantDistance(e RenderManifestEntry) int {
+	distance := 0
+	if e.DynamicTypeSize != "" && e.DynamicTypeSize != "default" {
+		distance += 4
 	}
-	if len(selected) == 0 {
-		selected = screens
+	if !isPrimaryDevice(e.DeviceProfileID) {
+		distance += 2
+	}
+	if e.Appearance != "light" {
+		distance++
+	}
+	return distance
+}
+
+func buildAllScreensContactSheet(rendersDir string, screens []ScreenParityResult, outPath string) error {
+	selected := screens
+	failed := 0
+	for _, s := range screens {
+		if s.ErrorMessage != "" {
+			failed++
+		}
 	}
 
 	cols := 4
@@ -463,9 +533,14 @@ func buildAllScreensContactSheet(rendersDir string, screens []ScreenParityResult
 	canvas := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
 	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{color.RGBA{244, 244, 246, 255}}, image.Point{}, draw.Src)
 
-	drawText(canvas, pad, 22, fmt.Sprintf("STEBE COMPILED SCREEN CONTACT SHEET  |  %d CHROME HTML RENDERS", len(selected)), 2, color.RGBA{24, 24, 28, 255})
+	title := fmt.Sprintf("STEBE COMPILED SCREEN CONTACT SHEET  |  %d CHROME HTML RENDERS", len(selected)-failed)
+	if failed > 0 {
+		title += fmt.Sprintf("  |  %d FAILED", failed)
+	}
+	drawText(canvas, pad, 22, title, 2, color.RGBA{24, 24, 28, 255})
 
-	for idx, s := range selected {
+	// Cells do not overlap, so they can be drawn concurrently.
+	drawCell := func(idx int, s ScreenParityResult) {
 		col := idx % cols
 		row := idx / cols
 		x := pad + col*(cellW+pad)
@@ -479,25 +554,42 @@ func buildAllScreensContactSheet(rendersDir string, screens []ScreenParityResult
 		if s.ReferencePngPath != "" {
 			diffLabel = fmt.Sprintf("diff %.2f%%", s.ContentAreaMeanAbsDiffPct)
 		}
+		if s.ErrorMessage != "" {
+			diffLabel = "FAILED"
+		}
 		label1 := fmt.Sprintf("%s #%s", s.ScreenSiteID, s.StateID)
 		label2 := fmt.Sprintf("%s | %s %s%s | %s | %dKB", s.ScenarioID, shortDevice(s.DeviceProfileID), s.Appearance, dynTag, diffLabel, s.HtmlByteCount/1024)
 		drawText(canvas, x, y+4, label1, 1, color.RGBA{20, 20, 24, 255})
 		badgeColor := color.RGBA{22, 128, 60, 255}
-		if s.ReferencePngPath == "" {
+		if s.ErrorMessage != "" {
+			badgeColor = color.RGBA{190, 42, 36, 255}
+		} else if s.ReferencePngPath == "" {
 			badgeColor = color.RGBA{100, 108, 122, 255}
 		} else if s.ContentAreaMeanAbsDiffPct > 3.5 || len(s.MissingExpectedTexts) > 0 {
 			badgeColor = color.RGBA{190, 42, 36, 255}
 		}
 		drawText(canvas, x, y+24, label2, 1, badgeColor)
+		drawRectBorder(canvas, x-1, y+headerH-1, cellW+2, cellH+2, color.RGBA{208, 210, 216, 255})
+		if s.ErrorMessage != "" {
+			drawText(canvas, x+12, y+headerH+24, "NO CHROME RENDER", 2, badgeColor)
+			return
+		}
 
 		img, err := decodeImage(filepath.Join(rendersDir, s.BrowserHtmlPngPath))
 		if err != nil {
-			continue
+			return
 		}
-		drawRectBorder(canvas, x-1, y+headerH-1, cellW+2, cellH+2, color.RGBA{208, 210, 216, 255})
-		scaled := resizeBilinear(img, cellW, cellH)
-		draw.Draw(canvas, image.Rect(x, y+headerH, x+cellW, y+headerH+cellH), scaled, image.Point{}, draw.Src)
+		draw.Draw(canvas, image.Rect(x, y+headerH, x+cellW, y+headerH+cellH), resizeBilinear(img, cellW, cellH), image.Point{}, draw.Src)
 	}
+	var wg sync.WaitGroup
+	for idx, s := range selected {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			drawCell(idx, s)
+		}()
+	}
+	wg.Wait()
 
 	return encodePng(outPath, canvas)
 }
@@ -615,7 +707,8 @@ func drawRectBorder(dst *image.RGBA, x, y, w, h int, c color.RGBA) {
 	}
 }
 
-func resizeBilinear(src image.Image, dstW, dstH int) *image.RGBA {
+func resizeBilinear(img image.Image, dstW, dstH int) *image.RGBA {
+	src := toRGBA(img)
 	sb := src.Bounds()
 	sw, sh := sb.Dx(), sb.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
@@ -636,14 +729,14 @@ func resizeBilinear(src image.Image, dstW, dstH int) *image.RGBA {
 			x1 := minInt(x0+1, sw-1)
 			wx := sx - float64(x0)
 
-			r00, g00, b00, a00 := src.At(sb.Min.X+x0, sb.Min.Y+y0).RGBA()
-			r10, g10, b10, a10 := src.At(sb.Min.X+x1, sb.Min.Y+y0).RGBA()
-			r01, g01, b01, a01 := src.At(sb.Min.X+x0, sb.Min.Y+y1).RGBA()
-			r11, g11, b11, a11 := src.At(sb.Min.X+x1, sb.Min.Y+y1).RGBA()
+			p00 := src.Pix[y0*src.Stride+x0*4:]
+			p10 := src.Pix[y0*src.Stride+x1*4:]
+			p01 := src.Pix[y1*src.Stride+x0*4:]
+			p11 := src.Pix[y1*src.Stride+x1*4:]
 
-			blend := func(c00, c10, c01, c11 uint32) uint8 {
-				top := float64(c00>>8)*(1-wx) + float64(c10>>8)*wx
-				bot := float64(c01>>8)*(1-wx) + float64(c11>>8)*wx
+			blend := func(c00, c10, c01, c11 uint8) uint8 {
+				top := float64(c00)*(1-wx) + float64(c10)*wx
+				bot := float64(c01)*(1-wx) + float64(c11)*wx
 				v := top*(1-wy) + bot*wy
 				if v < 0 {
 					return 0
@@ -653,12 +746,10 @@ func resizeBilinear(src image.Image, dstW, dstH int) *image.RGBA {
 				}
 				return uint8(v + 0.5)
 			}
-			dst.SetRGBA(dx, dy, color.RGBA{
-				R: blend(r00, r10, r01, r11),
-				G: blend(g00, g10, g01, g11),
-				B: blend(b00, b10, b01, b11),
-				A: blend(a00, a10, a01, a11),
-			})
+			out := dst.Pix[dy*dst.Stride+dx*4:]
+			for c := 0; c < 4; c++ {
+				out[c] = blend(p00[c], p10[c], p01[c], p11[c])
+			}
 		}
 	}
 	return dst
